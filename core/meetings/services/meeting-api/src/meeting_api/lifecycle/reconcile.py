@@ -289,8 +289,15 @@ async def reconcile_stale_nonterminal_sweep(
         # it terminal) reaps. A 404 ("untracked") is NOT evidence — a recreated runtime forgets live
         # bots (the orphaned-live-bot incident advanced a live, capturing meeting to `completed` on
         # exactly that 404). `stopping` is exempt (a stop was requested → it converges on its grace,
-        # gated on a CONFIRMED teardown below).
-        if status in _LIVENESS_GATED and bot_container_id:
+        # gated on a CONFIRMED teardown below). A PRE-ADMISSION row carrying `stop_requested` is
+        # exempt for the same reason: the person asked for the stop and the stage stays put (#807),
+        # so silence is not evidence of anything — the row must converge on a CONFIRMED teardown
+        # below, and an alive-but-unreachable bot is exactly what the backstop exists to kill.
+        if (
+            status in _LIVENESS_GATED
+            and bot_container_id
+            and not (stop_requested and status in _PRE_ACTIVE_NONTERMINAL)
+        ):
             probe = await _probe_bot_workload(runtime, bot_container_id, log=log)
             if probe == "untracked":
                 _log_workload_untracked(meeting_id, status, bot_container_id)

@@ -47,6 +47,7 @@ from sqlalchemy.orm.attributes import flag_modified
 
 from meeting_api.bot_spawn.adapters import SqlAlchemyMeetingRepo
 from meeting_api.bot_spawn.fakes import FakeRuntimeClient
+from meeting_api.bot_spawn.ports import DuplicateMeeting
 from meeting_api.capture.service import withdraw_capture
 from meeting_api.lifecycle.stop_router import InMemoryCommandPublisher
 from meeting_api.sessions.models import Base, Meeting, MeetingSession
@@ -72,11 +73,13 @@ async def _schema(engine) -> None:
     await SqlAlchemyControlStore(sf).ensure_schema()
 
 
-async def _seed_meeting(sf, *, status: str, data: dict | None = None) -> tuple[int, str]:
+async def _seed_meeting(
+    sf, *, status: str, data: dict | None = None, user_id: int = USER
+) -> tuple[int, str]:
     tag = secrets.token_hex(4)
     async with sf() as db:
         m = Meeting(
-            user_id=USER, platform="google_meet",
+            user_id=user_id, platform="google_meet",
             platform_specific_id=f"{NATIVE}-{tag}", status=status,
             bot_container_id=f"wl-{tag}",
             data=data or {},
@@ -291,6 +294,82 @@ async def test_pg_recovery_of_pre_admission_stop_never_reports_active():
         assert "failed" not in states, states
         read = await store.get_capture_for_meeting(str(meeting_id))
         assert read is not None and read.state == "completed"
+    finally:
+        await _cleanup(engine, seeded)
+        await engine.dispose()
+
+
+async def test_pg_late_active_write_cannot_revive_a_withdrawn_pre_admission_capture():
+    """A withdrawal at ``joining`` followed by a LATE ``active`` write leaves the
+    status at ``joining``. ``update_meeting_status`` suppresses non-terminal
+    writes on a withdrawn capture and keeps the pre-admission stage — kills the
+    mutant that writes ``stopping`` (or lets ``active`` land) over it."""
+    engine = _engine()
+    seeded: list[int] = []
+    try:
+        await _schema(engine)
+        sf = async_sessionmaker(engine, expire_on_commit=False)
+        repo = SqlAlchemyMeetingRepo(sf)
+        capture_data = {"tenant_id": TENANT, "state": "authorized"}
+        meeting_id, native = await _seed_meeting(
+            sf, status="joining", data={"zaki_capture": capture_data}
+        )
+        seeded.append(meeting_id)
+        await _seed_capture(SqlAlchemyControlStore(sf), meeting_id)
+
+        receipt = await withdraw_capture(
+            repo, InMemoryCommandPublisher(),
+            tenant_id=TENANT, user_id=USER, platform="google_meet",
+            native_meeting_id=native,
+            runtime=FakeRuntimeClient(),
+        )
+        assert receipt["state"] == "withdrawn"
+        assert (await _meeting_row(sf, meeting_id))["status"] == "joining"
+
+        sids = await repo.list_sessions(meeting_id=meeting_id)
+        assert sids
+        # The bot's stale `active` report lands AFTER the stop was recorded.
+        await repo.update_meeting_status(session_uid=sids[-1], status="active")
+
+        row = await _meeting_row(sf, meeting_id)
+        # Kills "the suppressed write does not keep the pre-admission stage":
+        # was "stopping" (or "active") under the mutant.
+        assert row["status"] == "joining", row["status"]
+    finally:
+        await _cleanup(engine, seeded)
+        await engine.dispose()
+
+
+async def test_pg_needs_help_counts_as_a_live_bot_for_delete_lookup_dedup_and_cap():
+    """DELETE /bots at ``needs_help`` must FIND the meeting — and the same
+    ``_LIVE_BOT_STATUSES`` set feeds the concurrency count and the spawn dedup.
+    A ``needs_help`` row dropped from that set 404s the stop and frees a slot
+    the live bot still holds (kills the mutant that removes it)."""
+    engine = _engine()
+    seeded: list[int] = []
+    user_id = USER + 1  # dedicated user so the cap count is exactly this row
+    try:
+        await _schema(engine)
+        sf = async_sessionmaker(engine, expire_on_commit=False)
+        repo = SqlAlchemyMeetingRepo(sf)
+        meeting_id, native = await _seed_meeting(
+            sf, status="needs_help", user_id=user_id
+        )
+        seeded.append(meeting_id)
+
+        # The lookup DELETE /bots runs first.
+        found = await repo.find_active(user_id, "google_meet", native)
+        assert found is not None and found["id"] == meeting_id, found
+
+        # The concurrency cap counts it.
+        assert await repo.count_active_bots(user_id=user_id) == 1
+
+        # And the spawn dedup refuses a second bot for the same meeting.
+        with pytest.raises(DuplicateMeeting):
+            await repo.create_meeting_guarded(
+                user_id=user_id, platform="google_meet",
+                native_meeting_id=native, data={},
+            )
     finally:
         await _cleanup(engine, seeded)
         await engine.dispose()

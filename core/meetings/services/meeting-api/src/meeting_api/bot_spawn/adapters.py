@@ -362,13 +362,15 @@ class SqlAlchemyMeetingRepo:
         persistence. NOTE: for every status EXCEPT `stopping`, ``updated_at`` staleness is a CANDIDATE
         signal only — the sweep additionally gates the reap on runtime workload liveness (see
         ``reconcile._LIVENESS_GATED``), because a silent-but-live bot stops bumping ``updated_at``
-        (`active`/`needs_help`) and a bot waiting in a lobby never bumps it at all
-        (`requested`/`joining`/`awaiting_admission` — L-0177).
+        (`active`) and a bot still waiting to get in never bumps it at all
+        (`requested`/`joining`/`awaiting_admission`/`needs_help` — L-0177).
 
-        Per-row window: ``stopping`` uses ``stop_grace`` (a stop was requested — clear it fast),
-        everything else uses ``active_grace`` (a longer idle so a momentarily-quiet live bot is not
-        reaped). Returns ``[(meeting_id, status, session_uid, bot_container_id, stop_requested), …]`` with
-        the LATEST session_uid per meeting (mirrors ``list_stale_stopping``)."""
+        Per-row window: ``stopping`` — and any PRE-ADMISSION row the user already stopped
+        (``stop_requested`` rides in ``data``) — uses ``stop_grace`` (a stop was requested —
+        clear it fast), everything else uses ``active_grace`` (a longer idle so a
+        momentarily-quiet live bot is not reaped). Returns ``[(meeting_id, status, session_uid,
+        bot_container_id, stop_requested), …]`` with the LATEST session_uid per meeting (mirrors
+        ``list_stale_stopping``)."""
         from datetime import datetime, timezone
 
         from sqlalchemy import select
@@ -394,9 +396,14 @@ class SqlAlchemyMeetingRepo:
             if mid in out or upd is None or not sid:
                 continue
             u = upd if upd.tzinfo else upd.replace(tzinfo=timezone.utc)
-            grace = stop_grace if status == "stopping" else active_grace
+            stop_req = bool(isinstance(data, dict) and data.get("stop_requested"))
+            grace = (
+                stop_grace
+                if status == "stopping"
+                or (stop_req and status in _PRE_ADMISSION_STATUSES)
+                else active_grace
+            )
             if (now - u).total_seconds() >= grace:
-                stop_req = bool(isinstance(data, dict) and data.get("stop_requested"))
                 out[mid] = (status, sid, bcid, stop_req)
         return [(mid, st, sid, bcid, sr) for mid, (st, sid, bcid, sr) in out.items()]
 

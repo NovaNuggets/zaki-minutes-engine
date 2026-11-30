@@ -372,9 +372,10 @@ class InMemoryMeetingRepo:
         self, *, stop_grace: float, active_grace: float
     ) -> list:
         """In-memory mirror of the SQL adapter's general reconcile query. A row is stale once its age
-        (now - ``updated_at``) passes its per-status grace (``stopping`` → stop_grace, else
-        active_grace). Rows carry a static created/updated timestamp, so a test sets ``updated_at`` (or
-        leaves it in the past) to mark a row stale; a row whose ``updated_at`` is recent is NOT listed."""
+        (now - ``updated_at``) passes its per-status grace (``stopping`` — and a pre-admission row the
+        user already stopped — → stop_grace, else active_grace). Rows carry a static created/updated
+        timestamp, so a test sets ``updated_at`` (or leaves it in the past) to mark a row stale; a row
+        whose ``updated_at`` is recent is NOT listed."""
         from datetime import datetime, timezone
 
         non_terminal = {
@@ -399,10 +400,15 @@ class InMemoryMeetingRepo:
                 continue
             if u.tzinfo is None:
                 u = u.replace(tzinfo=timezone.utc)
-            grace = stop_grace if row["status"] == "stopping" else active_grace
+            stop_req = bool(row.get("data", {}).get("stop_requested"))
+            grace = (
+                stop_grace
+                if row["status"] == "stopping"
+                or (stop_req and row["status"] in _PRE_ADMISSION_STATUSES)
+                else active_grace
+            )
             if (now - u).total_seconds() < grace:
                 continue
-            stop_req = bool(row.get("data", {}).get("stop_requested"))
             out[mid] = (row["status"], s["session_uid"], row.get("bot_container_id"), stop_req)
         return [(mid, st, sid, bcid, sr) for mid, (st, sid, bcid, sr) in out.items()]
 
