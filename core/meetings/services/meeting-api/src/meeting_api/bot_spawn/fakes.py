@@ -28,8 +28,11 @@ from .ports import (
     WorkloadUnknown,
 )
 
-_ACTIVE_STATUSES = ("requested", "joining", "awaiting_admission", "active")
+_ACTIVE_STATUSES = ("requested", "joining", "awaiting_admission", "needs_help", "active")
 _TERMINAL_STATUSES = ("completed", "failed")
+_PRE_ADMISSION_STATUSES = frozenset(
+    {"requested", "joining", "awaiting_admission", "needs_help"}
+)
 
 
 class InMemoryMeetingRepo:
@@ -283,7 +286,9 @@ class InMemoryMeetingRepo:
             row["data"]["zaki_capture"] = capture
         row["data"]["stop_requested"] = True
         should_stop = prior_status not in _TERMINAL_STATUSES
-        if should_stop:
+        # A pre-admission stop keeps its stage; `stopping` is only written over a status where
+        # the bot actually reached the meeting (mirrors the real adapter).
+        if should_stop and prior_status not in _PRE_ADMISSION_STATUSES:
             row["status"] = "stopping"
         return {
             "meeting": dict(row),
@@ -336,7 +341,14 @@ class InMemoryMeetingRepo:
             and status not in _TERMINAL_STATUSES
         )
         if suppressed_nonterminal:
-            status = row["status"] if row["status"] in _TERMINAL_STATUSES else "stopping"
+            # Mirrors the SQL adapter: a withdrawn capture collapses non-terminal writes to
+            # `stopping`, but a pre-admission stage is kept (the stop reports the stage reached).
+            status = (
+                row["status"]
+                if row["status"] in _TERMINAL_STATUSES
+                or row["status"] in _PRE_ADMISSION_STATUSES
+                else "stopping"
+            )
         row["status"] = status
         if completion_reason is not None and not suppressed_nonterminal:
             row["data"]["completion_reason"] = completion_reason
@@ -360,9 +372,10 @@ class InMemoryMeetingRepo:
         self, *, stop_grace: float, active_grace: float
     ) -> list:
         """In-memory mirror of the SQL adapter's general reconcile query. A row is stale once its age
-        (now - ``updated_at``) passes its per-status grace (``stopping`` → stop_grace, else
-        active_grace). Rows carry a static created/updated timestamp, so a test sets ``updated_at`` (or
-        leaves it in the past) to mark a row stale; a row whose ``updated_at`` is recent is NOT listed."""
+        (now - ``updated_at``) passes its per-status grace (``stopping`` — and a pre-admission row the
+        user already stopped — → stop_grace, else active_grace). Rows carry a static created/updated
+        timestamp, so a test sets ``updated_at`` (or leaves it in the past) to mark a row stale; a row
+        whose ``updated_at`` is recent is NOT listed."""
         from datetime import datetime, timezone
 
         non_terminal = {
@@ -387,10 +400,15 @@ class InMemoryMeetingRepo:
                 continue
             if u.tzinfo is None:
                 u = u.replace(tzinfo=timezone.utc)
-            grace = stop_grace if row["status"] == "stopping" else active_grace
+            stop_req = bool(row.get("data", {}).get("stop_requested"))
+            grace = (
+                stop_grace
+                if row["status"] == "stopping"
+                or (stop_req and row["status"] in _PRE_ADMISSION_STATUSES)
+                else active_grace
+            )
             if (now - u).total_seconds() < grace:
                 continue
-            stop_req = bool(row.get("data", {}).get("stop_requested"))
             out[mid] = (row["status"], s["session_uid"], row.get("bot_container_id"), stop_req)
         return [(mid, st, sid, bcid, sr) for mid, (st, sid, bcid, sr) in out.items()]
 

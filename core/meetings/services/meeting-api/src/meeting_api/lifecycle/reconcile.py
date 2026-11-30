@@ -103,7 +103,9 @@ _PRE_ACTIVE_NONTERMINAL = frozenset({"requested", "joining", "awaiting_admission
 # does NOT mean the bot is gone, so the active-reap on these is gated on POSITIVE evidence the bot's
 # workload is no longer alive (runtime liveness), NOT on `updated_at`/segment staleness. `stopping` is
 # EXCLUDED: a stop was requested, so it reaps on its short grace regardless (its bot SHOULD be leaving).
-_LIVE_NONTERMINAL = frozenset({"active", "needs_help"})
+# `needs_help` is excluded too: it is PRE-ADMISSION (the bot is still outside the door asking for
+# help), covered by `_PRE_ACTIVE_NONTERMINAL` — a lobby wait is silent by construction either way.
+_LIVE_NONTERMINAL = frozenset({"active"})
 
 # Statuses whose reap MUST be gated on the liveness probe — every non-terminal status EXCEPT
 # `stopping`. (L-0177) The gate used to be `_LIVE_NONTERMINAL` alone, which read the argument as "a
@@ -208,7 +210,15 @@ async def _escalate_untracked_zombie(
         f"workload {bot_container_id} untracked for >{int(grace)}s; presumed lost — "
         "runtime restart or external removal"
     )
-    stage = status if status in ("requested", "joining", "awaiting_admission") else "active"
+    # `failure_stage` must stay inside the sealed lifecycle.v1 FailureStage enum — `needs_help`
+    # is a STATUS, not a stage, and the callback seam rejects it (422). The FSM derives the stage
+    # server-side anyway (`_STATUS_TO_FAILURE_STAGE` maps NEEDS_HELP → AWAITING_ADMISSION); send
+    # the same value so the payload and the record agree.
+    stage = (
+        status
+        if status in ("requested", "joining", "awaiting_admission")
+        else "awaiting_admission" if status == "needs_help" else "active"
+    )
     body = {
         "connection_id": session_uid,
         "status": "failed",
@@ -272,15 +282,22 @@ async def reconcile_stale_nonterminal_sweep(
     now = time.monotonic()
     for meeting_id, status, session_uid, bot_container_id, stop_requested in stale:
         # LIVENESS GATE (the correctness fix): for a status where a bot may be legitimately QUIET —
-        # in the meeting (`active`/`needs_help`) OR still waiting to get in
-        # (`requested`/`joining`/`awaiting_admission`, L-0177) — `updated_at` staleness is NOT
+        # in the meeting (`active`) OR still waiting to get in
+        # (`requested`/`joining`/`awaiting_admission`/`needs_help`, L-0177) — `updated_at` staleness is NOT
         # evidence the bot is gone: segments stop bumping it during silence, and a lobby wait never
         # bumps it at all. Only POSITIVE evidence ("gone": the kernel TRACKS the workload and reports
         # it terminal) reaps. A 404 ("untracked") is NOT evidence — a recreated runtime forgets live
         # bots (the orphaned-live-bot incident advanced a live, capturing meeting to `completed` on
         # exactly that 404). `stopping` is exempt (a stop was requested → it converges on its grace,
-        # gated on a CONFIRMED teardown below).
-        if status in _LIVENESS_GATED and bot_container_id:
+        # gated on a CONFIRMED teardown below). A PRE-ADMISSION row carrying `stop_requested` is
+        # exempt for the same reason: the person asked for the stop and the stage stays put (#807),
+        # so silence is not evidence of anything — the row must converge on a CONFIRMED teardown
+        # below, and an alive-but-unreachable bot is exactly what the backstop exists to kill.
+        if (
+            status in _LIVENESS_GATED
+            and bot_container_id
+            and not (stop_requested and status in _PRE_ACTIVE_NONTERMINAL)
+        ):
             probe = await _probe_bot_workload(runtime, bot_container_id, log=log)
             if probe == "untracked":
                 _log_workload_untracked(meeting_id, status, bot_container_id)
@@ -403,17 +420,19 @@ def _log_untracked_escalated(meeting_id, status, workload_id, reason) -> None:
 # Workload states the runtime kernel reports as TERMINAL (the workload is gone).
 TERMINAL_WORKLOAD_STATES = frozenset({"destroyed", "failed", "exited", "crashed", "stopped", "error"})
 # Meeting statuses where the bot has NOT yet reported `active` — a terminal workload here means the bot
-# never started and never will (image-pull fail, OOM, crash on boot), so it can be classed `failed`
-# unambiguously.
-_PRE_ACTIVE_STATUSES = frozenset({"requested", "joining", "awaiting_admission"})
+# never started and never will (image-pull fail, OOM, crash on boot, or a `needs_help` escalation whose
+# workload died while it still waited outside the door), so it can be classed `failed` unambiguously.
+# `needs_help` is PRE-ADMISSION: the bot is still trying to get in, so a dead workload there is a
+# pre-active death, never a completed run (ADR-0022 / L-0164).
+_PRE_ACTIVE_STATUSES = frozenset({"requested", "joining", "awaiting_admission", "needs_help"})
 # Meeting statuses where a bot WAS (or is being) live in the meeting — a `stopping` row is a user-stop
-# in flight, and `active`/`needs_help` mean the bot reported live. `stopping` belongs here because the
-# stop path writes it ONLY over a status the bot reached the meeting in; a stop against a pre-active
-# bot leaves that stage in place instead (``stop_router``), so this set never has to guess.
-# A runtime-confirmed TERMINAL workload for one of these is real terminal evidence the run is over → the
-# meeting completes (it reached active, so `completed`, not `failed`). See
+# in flight, and `active` means the bot reported live. `stopping` belongs here because BOTH stop paths
+# write it ONLY over a status the bot reached the meeting in; a stop against a pre-active bot leaves
+# that stage in place instead (``stop_router`` and ``withdraw_capture``), so this set never has to
+# guess. A runtime-confirmed TERMINAL workload for one of these is real terminal evidence the run is
+# over → the meeting completes (it reached active, so `completed`, not `failed`). See
 # ``synthesize_terminal_for_dead_workload``.
-_WAS_ACTIVE_STATUSES = frozenset({"stopping", "active", "needs_help"})
+_WAS_ACTIVE_STATUSES = frozenset({"stopping", "active"})
 
 
 def _pre_active_completion_reason(status: Optional[str], stop_requested: bool = False) -> str:
@@ -453,12 +472,13 @@ async def synthesize_terminal_for_dead_workload(
     down IS that evidence (not a bare 404 / amnesia — the runtime is affirmatively reporting the workload
     gone). Two cases by the meeting's current stage:
 
-      * PRE-ACTIVE (``requested``/``joining``/``awaiting_admission``) — the bot never reported ``active`` and
-        never will (image-pull fail, OOM, crash on boot, or a stop that killed it in the waiting room
-        before it sent its own terminal callback) → synthetic ``failed`` attributed to the stage it died in
+      * PRE-ACTIVE (``requested``/``joining``/``awaiting_admission``/``needs_help``) — the bot never
+        reported ``active`` and never will (image-pull fail, OOM, crash on boot, a ``needs_help``
+        escalation whose workload died, or a stop that killed it in the waiting room before it sent
+        its own terminal callback) → synthetic ``failed`` attributed to the stage it died in
         (CC5). When the USER stopped it (``stop_requested`` rides in ``data``) the FSM classifies that
         report ``completed(stopped)``, stage kept — a user stop is not a failure (L-0165).
-      * WAS-ACTIVE (``stopping``/``active``/``needs_help``) — the bot reached the meeting, but its workload
+      * WAS-ACTIVE (``stopping``/``active``) — the bot reached the meeting, but its workload
         is now confirmed gone WITHOUT its own terminal callback having landed (e.g. it was SIGKILLed at
         teardown before it could POST ``completed``). This is exactly the reaper-loop incident: DELETE
         ``/workloads/{id}`` → 200, runtime posts ``state=destroyed``, but the meeting stayed ``stopping``
@@ -486,7 +506,10 @@ async def synthesize_terminal_for_dead_workload(
             # The bot FSM's lone pre-active terminal. With `stop_requested` in `data` below, the FSM
             # lands it `completed(stopped)` instead — a user stop is not a failure (L-0165).
             "status": "failed",
-            "failure_stage": status,                    # the stage the bot died IN (requested/joining/…)
+            # `needs_help` is a STATUS, not a FailureStage — the callback seam validates the enum
+            # and would 422 it. The FSM derives the stage server-side anyway; send the same
+            # mapping `_STATUS_TO_FAILURE_STAGE` applies (NEEDS_HELP → AWAITING_ADMISSION).
+            "failure_stage": "awaiting_admission" if status == "needs_help" else status,
             "completion_reason": _pre_active_completion_reason(status, stop_requested),
             "reason": (
                 f"stopped by the user at {status} (never admitted)"
