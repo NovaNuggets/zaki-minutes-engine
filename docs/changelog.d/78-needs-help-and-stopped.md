@@ -1,0 +1,1 @@
+- **The meeting bot now tells ZAKI when it needs help to get in, and a stop before it got in is reported as a stop, not a refusal (#78).**
