@@ -459,7 +459,8 @@ async def withdraw_capture(
             # makes all later transcript and recording writes fail closed.
             if (
                 runtime is not None
-                and result["prior_status"] in {"requested", "joining", "awaiting_admission"}
+                and result["prior_status"]
+                in {"requested", "joining", "awaiting_admission", "needs_help"}
                 and meeting.get("bot_container_id")
             ):
                 try:

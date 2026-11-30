@@ -30,6 +30,19 @@ from .ports import (
     WorkloadUnknown,
 )
 
+# Meeting statuses where a bot workload EXISTS or is being brought up — it holds a session slot,
+# a quota slot, and (for `needs_help`) an authenticated profile. `stopping` is deliberately NOT
+# here: the stop is in flight and the row is already one-shot guarded by `stop_requested`.
+# `needs_help` IS here: the bot is still outside the door but its workload is very much alive.
+_LIVE_BOT_STATUSES = ("requested", "joining", "awaiting_admission", "needs_help", "active")
+
+# Pre-admission stages: `stopping` must never be written over one of these — it would destroy the
+# only record of how far the bot got (#807), and every downstream reader (`_WAS_ACTIVE_STATUSES`,
+# the persisted-status rehydration, the Hub's adjacency guard) would then conclude it had been live.
+_PRE_ADMISSION_STATUSES = frozenset(
+    {"requested", "joining", "awaiting_admission", "needs_help"}
+)
+
 
 def _row_to_dict(m) -> dict:
     return {
@@ -75,7 +88,7 @@ class SqlAlchemyMeetingRepo:
                     Meeting.user_id == user_id,
                     Meeting.platform == platform,
                     Meeting.platform_specific_id == native_meeting_id,
-                    Meeting.status.in_(["requested", "joining", "awaiting_admission", "active"]),
+                    Meeting.status.in_(_LIVE_BOT_STATUSES),
                 )
                 .order_by(Meeting.created_at.desc())
             )
@@ -91,7 +104,7 @@ class SqlAlchemyMeetingRepo:
             stmt = (
                 select(Meeting)
                 .where(
-                    Meeting.status.in_(["requested", "joining", "awaiting_admission", "active", "stopping"]),
+                    Meeting.status.in_(list(_LIVE_BOT_STATUSES) + ["stopping"]),
                     Meeting.data["auth_userdata_path"].astext == userdata_s3_path,
                 )
                 .order_by(Meeting.created_at.desc())
@@ -237,7 +250,15 @@ class SqlAlchemyMeetingRepo:
                 and status not in ("completed", "failed")
             )
             if suppressed_nonterminal:
-                status = m.status if m.status in ("completed", "failed") else "stopping"
+                # A withdrawn capture collapses non-terminal writes to `stopping` — EXCEPT a
+                # pre-admission stage, which is kept so the stop still reports the stage the
+                # bot really reached (the meetings row ends `completed(stopped)`, stage intact).
+                status = (
+                    m.status
+                    if m.status in ("completed", "failed")
+                    or m.status in _PRE_ADMISSION_STATUSES
+                    else "stopping"
+                )
             m.status = status
             if completion_reason is not None and not suppressed_nonterminal:
                 merged["completion_reason"] = completion_reason
@@ -290,7 +311,7 @@ class SqlAlchemyMeetingRepo:
                 .select_from(Meeting)
                 .where(
                     Meeting.user_id == user_id,
-                    Meeting.status.in_(["requested", "joining", "awaiting_admission", "active"]),
+                    Meeting.status.in_(_LIVE_BOT_STATUSES),
                     Meeting.platform != "browser_session",  # infra excluded (parent meetings.py:1091)
                 )
             )
@@ -413,7 +434,7 @@ class SqlAlchemyMeetingRepo:
         if max_concurrent is not None and max_concurrent <= 0:
             raise MaxBotsExceeded(user_id, max_concurrent)
 
-        active = ["requested", "joining", "awaiting_admission", "active"]
+        active = list(_LIVE_BOT_STATUSES)
         async with self._session_factory() as db:
             # Per-user serialization: hold the advisory lock for the whole transaction.
             await db.execute(
@@ -729,7 +750,15 @@ class SqlAlchemyMeetingRepo:
                 data["zaki_capture"] = capture
             data["stop_requested"] = True
             should_stop = prior_status not in ("completed", "failed")
-            status = "stopping" if should_stop else prior_status
+            # A PRE-ADMISSION stop keeps its stage (joining / awaiting_admission / needs_help):
+            # `stopping` means "a live bot is being asked to leave", and writing it over a
+            # stage the bot never left would make every downstream reader conclude it had been
+            # live — the person's stop would then be reported as a refusal instead of a stop.
+            status = (
+                "stopping"
+                if should_stop and prior_status not in _PRE_ADMISSION_STATUSES
+                else prior_status
+            )
             await db.execute(
                 self._statement(
                     "UPDATE meetings SET status = :status, data = CAST(:data AS jsonb) "
