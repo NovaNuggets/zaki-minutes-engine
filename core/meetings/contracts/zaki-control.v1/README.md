@@ -86,12 +86,19 @@ never changes sealed conformance. A successful capture creation returns only `st
 
 ```text
 requested          → joining | failed
-joining            → awaiting_admission | active | failed
-awaiting_admission → active | failed
+joining            → awaiting_admission | needs_help | active | completed | failed
+awaiting_admission → needs_help | active | completed | failed
+needs_help         → active | completed | failed
 active             → stopping | completed | failed
 stopping           → completed | failed
 completed | failed → (terminal; no successor)
 ```
+
+`needs_help` is the bot's admission-wait escalation: it is entered only from `joining` or
+`awaiting_admission` and leaves only to `active`, `completed` or `failed`. A `completed` reached
+directly from `joining`, `awaiting_admission` or `needs_help` happens only on the person's stop —
+that is an engine rule, not a wire field, so the wire carries the state alone. `needs_help` added
+no wire field: the only wire change is the new `LifecycleState` enum member.
 
 No-lobby platforms may move directly from `joining` to `active`; natural meeting completion may move
 from `active` to `completed`. A failed state always carries one named `failure_code`; other states must

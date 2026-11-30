@@ -1,0 +1,7 @@
+{
+  "sequences": [
+    ["requested", "joining", "needs_help", "awaiting_admission"],
+    ["requested", "joining", "needs_help", "stopping"],
+    ["requested", "needs_help"]
+  ]
+}

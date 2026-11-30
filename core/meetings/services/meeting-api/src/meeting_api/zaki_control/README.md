@@ -56,7 +56,10 @@ running expiry worker would retain data past the advertised window.
   agree. A mismatch is `subject_mismatch` and must not reveal whether a foreign resource exists.
 - **Lifecycle adjacency is enforced, not assumed.** `_ADJACENCY` in `callbacks.py` is the single
   authority. The store's `UPDATE` is unconditional by design, so `record_capture_status` is what
-  keeps a skipped join or a post-terminal move from being written. Recovery walks start from the
+  keeps a skipped join or a post-terminal move from being written. The graph also carries
+  `needs_help` — entered from `joining` or `awaiting_admission`, leaving only to `active`,
+  `completed` or `failed` — and `completed` directly from `joining`, `awaiting_admission` or
+  `needs_help` for the person's pre-admission stop. Recovery walks start from the
   capture's *current* state — replaying a fixed prefix would drive `stopping → joining`.
 - **A failed capture must say WHY.** `failure_code` is the only surviving evidence of a failure:
   the per-meeting bot workload is destroyed after each run. The engine derives real attribution
