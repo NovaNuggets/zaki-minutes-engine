@@ -10,8 +10,9 @@ Executable positive and negative vectors for the ZAKI Minutes control-plane boun
   requested-only creation response; custom Jitsi hosts are explicit conformance context, with an
   unconfigured-host and attacker-lookalike negative.
 - Lifecycle: failed status requires a named code; valid active/completed statuses pin lifecycle and
-  metering terminality; every allowed graph edge passes while skipped joins and post-terminal
-  transitions reject.
+  metering terminality; every allowed graph edge passes — including the `needs_help` admission-wait
+  state and the pre-admission `completed` stop edges — while skipped joins, illegal `needs_help`
+  successors and post-terminal transitions reject.
 - Callbacks: typed status and cumulative usage events; callback-native authenticated/unauthenticated
   failures; reordered/exact-duplicate settlement is executable, while mutated event replay,
   pre/post-terminal sequence conflict, decreasing totals, free-form failure, request-shaped callback

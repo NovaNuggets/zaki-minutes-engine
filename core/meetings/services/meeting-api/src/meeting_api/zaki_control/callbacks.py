@@ -171,8 +171,9 @@ def failure_code_from_meeting_data(data: object) -> str | None:
 # rather than being silently written by a store UPDATE.
 _ADJACENCY: dict[str, tuple[str, ...]] = {
     "requested": ("joining", "failed"),
-    "joining": ("awaiting_admission", "active", "failed"),
-    "awaiting_admission": ("active", "failed"),
+    "joining": ("awaiting_admission", "needs_help", "active", "completed", "failed"),
+    "awaiting_admission": ("needs_help", "active", "completed", "failed"),
+    "needs_help": ("active", "completed", "failed"),
     "active": ("stopping", "completed", "failed"),
     "stopping": ("completed", "failed"),
     "completed": (),

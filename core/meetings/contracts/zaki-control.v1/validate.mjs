@@ -26,8 +26,9 @@ const mutationOperations = [
 const CALLBACK_TEST_KEY = "zaki-control-v1-contract-test-key";
 const lifecycleTransitions = {
   requested: new Set(["joining", "failed"]),
-  joining: new Set(["awaiting_admission", "active", "failed"]),
-  awaiting_admission: new Set(["active", "failed"]),
+  joining: new Set(["awaiting_admission", "needs_help", "active", "completed", "failed"]),
+  awaiting_admission: new Set(["needs_help", "active", "completed", "failed"]),
+  needs_help: new Set(["active", "completed", "failed"]),
   active: new Set(["stopping", "completed", "failed"]),
   stopping: new Set(["completed", "failed"]),
   completed: new Set(),

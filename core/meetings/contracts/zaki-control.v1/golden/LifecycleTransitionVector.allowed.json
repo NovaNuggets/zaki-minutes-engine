@@ -6,6 +6,11 @@
     ["requested", "failed"],
     ["requested", "joining", "awaiting_admission", "failed"],
     ["requested", "joining", "active", "failed"],
-    ["requested", "joining", "active", "stopping", "failed"]
+    ["requested", "joining", "active", "stopping", "failed"],
+    ["requested", "joining", "completed"],
+    ["requested", "joining", "awaiting_admission", "needs_help", "active", "completed"],
+    ["requested", "joining", "needs_help", "failed"],
+    ["requested", "joining", "needs_help", "completed"],
+    ["requested", "joining", "awaiting_admission", "completed"]
   ]
 }

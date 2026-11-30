@@ -16,6 +16,7 @@ import hashlib
 import hmac
 import json
 from pathlib import Path
+import re
 
 import jsonschema
 import pytest
@@ -373,13 +374,35 @@ def test_lifecycle_graph_matches_the_sealed_adjacency():
     """The runtime's graph IS the contract graph — not a superset that quietly permits more."""
     assert _ADJACENCY == {
         "requested": ("joining", "failed"),
-        "joining": ("awaiting_admission", "active", "failed"),
-        "awaiting_admission": ("active", "failed"),
+        "joining": ("awaiting_admission", "needs_help", "active", "completed", "failed"),
+        "awaiting_admission": ("needs_help", "active", "completed", "failed"),
+        "needs_help": ("active", "completed", "failed"),
         "active": ("stopping", "completed", "failed"),
         "stopping": ("completed", "failed"),
         "completed": (),
         "failed": (),
     }
+
+
+def test_the_two_graph_copies_agree_edge_for_edge():
+    """`validate.mjs` and `_ADJACENCY` are two hand-maintained copies of one graph.
+
+    A diff of the two must print nothing: an edge present in only one copy either rejects a legal
+    move in the sealed harness or forwards an illegal one at runtime. This parses the JS
+    `lifecycleTransitions` literal out of the contract's own validator and compares it with the
+    runtime authority, successors in contract order.
+    """
+    source = (CONTRACT / "validate.mjs").read_text()
+    block = source.split("const lifecycleTransitions = {", 1)[1].split("};", 1)[0]
+    js_graph = {
+        match.group(1): tuple(
+            state.strip().strip('"')
+            for state in (match.group(2) or "").split(",")
+            if state.strip()
+        )
+        for match in re.finditer(r"(\w+): new Set\((?:\[([^\]]*)\])?\)", block)
+    }
+    assert js_graph == _ADJACENCY
 
 
 @pytest.mark.parametrize("terminal", ["completed", "failed"])
@@ -515,6 +538,27 @@ async def test_a_pre_advanced_capture_records_nothing():
 
     assert await store.pending_callbacks(limit=50, capture_id="cap-1") == ()
     assert store.captures["cap-1"].state == "active"
+
+
+async def test_needs_help_from_awaiting_admission_reaches_the_hub():
+    """The bot already reports `awaiting_admission → needs_help`; the send guard decides.
+
+    Before `needs_help` entered the sealed graph the guard dropped the report at the
+    `_LIFECYCLE_STATES` check and the Hub's card stayed on the admission wait. With the enum
+    member and the edges sealed, the same report is forwarded as a `minutes.capture.status`
+    event — this is the deploy-order coupling ADR-0022 sequences behind the Hub pin.
+    """
+    store, capture, dispatcher = _dispatcher("awaiting_admission")
+
+    await dispatcher.record_capture_status(capture, state="needs_help")
+
+    assert store.captures["cap-1"].state == "needs_help"
+    statuses = [
+        event.body["data"].get("state")
+        for event in await store.pending_callbacks(limit=50, capture_id="cap-1")
+        if event.body.get("event_type") == "minutes.capture.status"
+    ]
+    assert statuses == ["needs_help"], statuses
 
 
 async def test_status_guard_refuses_a_skipped_join_on_the_real_dispatcher():

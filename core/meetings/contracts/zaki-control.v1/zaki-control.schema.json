@@ -339,7 +339,7 @@
       }
     },
     "LifecycleState": {
-      "enum": ["requested", "joining", "awaiting_admission", "active", "stopping", "completed", "failed"]
+      "enum": ["requested", "joining", "awaiting_admission", "needs_help", "active", "stopping", "completed", "failed"]
     },
     "LifecycleTransitionVector": {
       "description": "Conformance-only lifecycle sequences; not a wire shape.",
