@@ -230,12 +230,15 @@ def test_single_flight_while_a_refresh_is_blocked(monkeypatch):
     assert len(calls) == 1, f"polls during one blocked probe ran {len(calls)} probes"
 
 
+@pytest.mark.parametrize("start_exc", [RuntimeError, MemoryError])
 def test_thread_start_failure_clears_in_flight_and_the_next_stale_poll_retries(
-    monkeypatch, caplog
+    monkeypatch, caplog, start_exc
 ):
     """A ``Thread.start()`` failure between the in-flight mark and ``_run`` must clear the
     mark under the lock: that stale poll still answers 200 from the cache, the next stale
-    poll starts exactly one refresh, and the landed verdict is what the spawn gate reads."""
+    poll starts exactly one refresh, and the landed verdict is what the spawn gate reads.
+    The ``except`` is ``BaseException`` — the pin runs over a ``RuntimeError`` AND a
+    ``MemoryError`` so a narrowed handler cannot hide."""
     import meeting_api.app as app_mod
 
     _seed_stt_verdict({"ok": True, "status": 200}, age_s=_stt_ttl() + 1)
@@ -255,7 +258,7 @@ def test_thread_start_failure_clears_in_flight_and_the_next_stale_poll_retries(
         def start(self):
             if failures["n"]:
                 failures["n"] -= 1
-                raise RuntimeError("can't start new thread")
+                raise start_exc("can't start new thread")
             return super().start()
 
     monkeypatch.setattr(app_mod.threading, "Thread", FlakyThread)
@@ -272,6 +275,12 @@ def test_thread_start_failure_clears_in_flight_and_the_next_stale_poll_retries(
     assert any("probe refresh could not start" in r.message for r in caplog.records), (
         "a failed Thread.start() must be logged once"
     )
+    start_record = next(
+        r for r in caplog.records if "probe refresh could not start" in r.message
+    )
+    assert start_record.exc_info is not None, (
+        "the start-failure warning must carry its traceback"
+    )
 
     r2 = client.get("/health")
     assert r2.status_code == 200, r2.text
@@ -282,17 +291,20 @@ def test_thread_start_failure_clears_in_flight_and_the_next_stale_poll_retries(
     assert app.state.probe_refresh_in_flight is False
 
 
+@pytest.mark.parametrize("refresh_exc", [OSError, ValueError])
 def test_failed_refresh_clears_in_flight_and_the_next_stale_poll_retries(
-    monkeypatch, caplog
+    monkeypatch, caplog, refresh_exc
 ):
     """A refresh that raises clears the in-flight mark in ``finally`` — the next stale poll
-    may start another — and the failure is logged, never silent."""
+    may start another — and the failure is logged, never silent. The ``except`` is
+    ``Exception`` — the pin runs over an ``OSError`` AND a non-``OSError`` so a narrowed
+    handler cannot hide."""
     _seed_stt_verdict({"ok": True, "status": 200}, age_s=_stt_ttl() + 1)
     calls = []
 
     def boom(spec, env):
         calls.append(1)
-        raise OSError("probe exploded")
+        raise refresh_exc("probe exploded")
 
     monkeypatch.setattr(cp, "_run_probe", boom)
     app = create_app()
@@ -309,6 +321,12 @@ def test_failed_refresh_clears_in_flight_and_the_next_stale_poll_retries(
         )
     assert any("probe refresh failed" in r.message for r in caplog.records), (
         "a failed refresh must be logged"
+    )
+    refresh_record = next(
+        r for r in caplog.records if "probe refresh failed" in r.message
+    )
+    assert refresh_record.exc_info is not None, (
+        "the failed-refresh warning must carry its traceback"
     )
 
 
@@ -336,6 +354,86 @@ def test_unconfigured_capability_never_probes(monkeypatch):
     time.sleep(0.3)
     assert scheduled == [], "an unconfigured capability must never schedule a refresh"
     assert calls == [], "an unconfigured capability must never start a probe"
+
+
+_STT_ENV_CASES = [
+    pytest.param(True, True, cp.CONFIGURED, id="both-set"),
+    pytest.param(False, False, cp.NOT_CONFIGURED, id="neither-set"),
+    pytest.param(True, False, cp.MISCONFIGURED, id="url-only"),
+    pytest.param(False, True, cp.MISCONFIGURED, id="token-only"),
+]
+
+
+def _set_stt_env(monkeypatch, url_set: bool, token_set: bool) -> None:
+    if url_set:
+        monkeypatch.setenv("TRANSCRIPTION_SERVICE_URL", "http://stt.test/transcribe")
+    else:
+        monkeypatch.delenv("TRANSCRIPTION_SERVICE_URL", raising=False)
+    if token_set:
+        monkeypatch.setenv("TRANSCRIPTION_SERVICE_TOKEN", "test-stt-token")
+    else:
+        monkeypatch.delenv("TRANSCRIPTION_SERVICE_TOKEN", raising=False)
+
+
+@pytest.mark.parametrize("url_set,token_set,expected", _STT_ENV_CASES)
+def test_stt_env_state_gates_probe_scheduling(
+    monkeypatch, url_set, token_set, expected
+):
+    """Every env tri-state, schedule side: ONLY ``configured`` may schedule a refresh.
+    A half-configured ``stt`` (``misconfigured``) must behave exactly like
+    ``not_configured`` — no ``probe`` key, no scheduled refresh, no billed call. This pins
+    both ``state == CONFIGURED`` guards' schedule half against ``!= NOT_CONFIGURED``."""
+    import meeting_api.app as app_mod
+
+    _set_stt_env(monkeypatch, url_set, token_set)
+    scheduled = []
+    monkeypatch.setattr(
+        app_mod, "_schedule_probe_refresh",
+        lambda app, names: scheduled.append(names),
+    )
+    calls = []
+    monkeypatch.setattr(
+        cp, "_run_probe", lambda spec, env: calls.append(1) or {"ok": True}
+    )
+    client = _client()
+    r = client.get("/health")
+    assert r.status_code == 200
+    stt = r.json()["capabilities"]["stt"]
+    assert stt["state"] == expected
+    if expected == cp.CONFIGURED:
+        assert scheduled == [["stt"]], (
+            "a configured stt with a cold cache must schedule exactly one refresh"
+        )
+    else:
+        assert "probe" not in stt
+        time.sleep(0.3)
+        assert scheduled == [], (
+            "a capability whose env state is not configured must never schedule a refresh"
+        )
+    assert calls == [], "the schedule side must never run a probe itself"
+
+
+@pytest.mark.parametrize("url_set,token_set,expected", _STT_ENV_CASES)
+def test_stt_env_state_gates_the_refresh_itself(
+    monkeypatch, url_set, token_set, expected
+):
+    """Refresh side: ``_refresh_stale_probes`` re-derives the env state before probing —
+    a capability named by a refresh but not ``configured`` is skipped, so a stray schedule
+    can never bill a probe for a half-configured capability."""
+    import meeting_api.app as app_mod
+
+    _set_stt_env(monkeypatch, url_set, token_set)
+    calls = []
+    monkeypatch.setattr(
+        cp, "_run_probe", lambda spec, env: calls.append(1) or {"ok": True}
+    )
+    app_mod._refresh_stale_probes(["stt"])
+    if expected == cp.CONFIGURED:
+        assert calls == [1], "a configured stt must be probed by the refresh"
+    else:
+        assert calls == [], (
+            "a capability whose env state is not configured must never be probed"
+        )
 
 
 def test_refresh_rechecks_env_state_before_probing(monkeypatch):
@@ -424,6 +522,42 @@ def test_stale_config_fault_verdict_still_demotes_while_refresh_runs(monkeypatch
         assert stt["state"] == cp.MISCONFIGURED
         assert stt["probe"]["ok"] is False
         assert stt["probe"]["kind"] == "unauthorized"
+        # A SECOND poll while the same refresh is still blocked is served the SAME stale
+        # verdict — the cache entry is evicted only when the refresh writes its result, so
+        # a poll mid-refresh can never green a broken backend.
+        r2 = client.get("/health")
+        assert r2.status_code == 200
+        stt2 = r2.json()["capabilities"]["stt"]
+        assert stt2["state"] == cp.MISCONFIGURED
+        assert stt2["probe"]["ok"] is False
+        assert stt2["probe"]["kind"] == "unauthorized"
+    finally:
+        gate.set()
+
+
+def test_refresh_thread_is_a_daemon(monkeypatch):
+    """The refresh runs on a DAEMON thread: a probe that hangs must never keep the process
+    alive at interpreter shutdown. (A deadline on the hang itself is L-2038, out of scope.)"""
+    _seed_stt_verdict({"ok": True, "status": 200}, age_s=_stt_ttl() + 1)
+    gate = threading.Event()
+    started = threading.Event()
+
+    def blocking_probe(spec, env):
+        started.set()
+        gate.wait(timeout=10)
+        return {"ok": True, "status": 200}
+
+    monkeypatch.setattr(cp, "_run_probe", blocking_probe)
+    client = _client()
+    try:
+        assert client.get("/health").status_code == 200
+        assert started.wait(timeout=5), "the stale verdict must start a refresh"
+        refresh = [
+            t for t in threading.enumerate()
+            if t.name == "meeting-api-config-probe-refresh"
+        ]
+        assert len(refresh) == 1, "expected exactly one refresh thread in flight"
+        assert refresh[0].daemon is True, "the refresh thread must be a daemon"
     finally:
         gate.set()
 
