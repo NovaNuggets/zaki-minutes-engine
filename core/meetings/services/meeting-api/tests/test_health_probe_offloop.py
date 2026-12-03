@@ -202,6 +202,59 @@ def test_verdict_exactly_at_ttl_boundary_is_stale(monkeypatch):
     )
 
 
+_HEALTH_ROW_VERDICTS = {
+    "ok": {"ok": True, "status": 200},
+    "unauthorized": {
+        "ok": False, "status": 401, "kind": "unauthorized", "reason": "r",
+    },
+    "invalid_endpoint": {
+        "ok": False, "status": 404, "kind": "invalid_endpoint", "reason": "r",
+    },
+    "exhausted": {
+        "ok": False, "status": 402, "kind": "exhausted", "reason": "r",
+    },
+    "unreachable": {"ok": False, "kind": "unreachable", "reason": "r"},
+    "kindless_failure": {"ok": False, "reason": "r"},
+}
+
+
+@pytest.mark.parametrize("age", ["1s", "ttl-1", "ttl", "ttl+1"])
+@pytest.mark.parametrize("verdict_kind", list(_HEALTH_ROW_VERDICTS))
+def test_health_row_tells_the_truth_for_every_verdict_and_age(
+    monkeypatch, verdict_kind, age
+):
+    """The whole demote/fresh partition of ``_capability_health_rows``, through GET
+    /health: EVERY verdict kind the probe can produce — ok, each config-fault kind,
+    ``unreachable`` and a kind-less failure — at EVERY age around ``ttl_s`` (read from the
+    declaration). ``probe`` is served verbatim; ``state`` is ``configured`` iff the verdict
+    is ok (any failure demotes, fresh or stale); a verdict aged ``>= ttl_s`` schedules
+    exactly one refresh and a fresher one schedules none; and no poll ever runs the probe
+    itself."""
+    import meeting_api.app as app_mod
+
+    ttl = _stt_ttl()
+    age_s = {"1s": 1.0, "ttl-1": ttl - 1, "ttl": ttl, "ttl+1": ttl + 1}[age]
+    verdict = _HEALTH_ROW_VERDICTS[verdict_kind]
+    _seed_stt_verdict(verdict, age_s=age_s)
+    scheduled, calls = [], []
+    monkeypatch.setattr(
+        app_mod, "_schedule_probe_refresh",
+        lambda app, names: scheduled.append(names),
+    )
+    monkeypatch.setattr(
+        cp, "_run_probe", lambda spec, env: calls.append(1) or {"ok": True}
+    )
+    client = _client()
+    r = client.get("/health")
+    assert r.status_code == 200
+    row = r.json()["capabilities"]["stt"]
+    assert row["probe"] == verdict
+    assert row["state"] == (cp.CONFIGURED if verdict["ok"] else cp.MISCONFIGURED)
+    stale = age_s >= ttl
+    assert scheduled == ([["stt"]] if stale else [])
+    assert calls == []
+
+
 def test_single_flight_while_a_refresh_is_blocked(monkeypatch):
     """Several stale polls during ONE blocked probe start exactly ONE ``_run_probe`` — the
     single-flight guard is what keeps a polling kubelet from billing a probe per request."""
@@ -238,7 +291,7 @@ def test_thread_start_failure_clears_in_flight_and_the_next_stale_poll_retries(
     mark under the lock: that stale poll still answers 200 from the cache, the next stale
     poll starts exactly one refresh, and the landed verdict is what the spawn gate reads.
     The ``except`` is ``BaseException`` — the pin runs over a ``RuntimeError`` AND a
-    ``MemoryError`` so a narrowed handler cannot hide."""
+    ``MemoryError`` so a handler narrowed below ``Exception`` cannot hide."""
     import meeting_api.app as app_mod
 
     _seed_stt_verdict({"ok": True, "status": 200}, age_s=_stt_ttl() + 1)
@@ -291,14 +344,67 @@ def test_thread_start_failure_clears_in_flight_and_the_next_stale_poll_retries(
     assert app.state.probe_refresh_in_flight is False
 
 
-@pytest.mark.parametrize("refresh_exc", [OSError, ValueError])
+def test_thread_build_failure_clears_in_flight_and_the_next_stale_poll_retries(
+    monkeypatch,
+):
+    """Sibling of the start-failure pin: ``Thread(...)`` itself raising — ``MemoryError``
+    under the same memory exhaustion ``start()`` sees — is inside the ``try`` too. That
+    stale poll still answers 200 from the cache, the mark is cleared, and the next stale
+    poll lands the verdict. ``MemoryError`` IS an ``Exception``, so a ``Thread`` built
+    outside the ``try`` makes /health answer 500 and wedges the mark."""
+    import meeting_api.app as app_mod
+
+    _seed_stt_verdict({"ok": True, "status": 200}, age_s=_stt_ttl() + 1)
+    verdict = {"ok": True, "status": 200, "refreshed": True}
+    calls = []
+
+    def probe(spec, env):
+        calls.append(1)
+        return verdict
+
+    monkeypatch.setattr(cp, "_run_probe", probe)
+
+    real_thread = threading.Thread
+    failures = {"n": 1}
+
+    class BuildFailsThread(real_thread):
+        def __init__(self, *args, **kwargs):
+            if (
+                kwargs.get("name") == "meeting-api-config-probe-refresh"
+                and failures["n"]
+            ):
+                failures["n"] -= 1
+                raise MemoryError("cannot allocate the thread")
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(app_mod.threading, "Thread", BuildFailsThread)
+
+    app = create_app()
+    client = TestClient(app, raise_server_exceptions=False)
+    r1 = client.get("/health")
+    assert r1.status_code == 200, r1.text
+    assert app.state.probe_refresh_in_flight is False, (
+        "a Thread() that raises must clear the in-flight mark"
+    )
+    assert calls == [], "a thread that was never built must not run the probe"
+
+    r2 = client.get("/health")
+    assert r2.status_code == 200, r2.text
+    assert wait_until(
+        lambda: cp.cached_probe_verdict("stt", max_age_s=_stt_ttl()) == verdict
+    ), "the next stale poll must start a refresh that lands the verdict"
+    assert calls == [1], f"expected exactly one refresh probe, got {calls}"
+    assert app.state.probe_refresh_in_flight is False
+
+
+@pytest.mark.parametrize("refresh_exc", [OSError, ValueError, KeyError])
 def test_failed_refresh_clears_in_flight_and_the_next_stale_poll_retries(
     monkeypatch, caplog, refresh_exc
 ):
     """A refresh that raises clears the in-flight mark in ``finally`` — the next stale poll
     may start another — and the failure is logged, never silent. The ``except`` is
-    ``Exception`` — the pin runs over an ``OSError`` AND a non-``OSError`` so a narrowed
-    handler cannot hide."""
+    ``Exception`` — the pin runs over an ``OSError``, a ``ValueError`` and a ``KeyError``
+    so a handler narrowed below ``Exception`` cannot hide."""
     _seed_stt_verdict({"ok": True, "status": 200}, age_s=_stt_ttl() + 1)
     calls = []
 
@@ -328,6 +434,51 @@ def test_failed_refresh_clears_in_flight_and_the_next_stale_poll_retries(
     assert refresh_record.exc_info is not None, (
         "the failed-refresh warning must carry its traceback"
     )
+
+
+@pytest.mark.parametrize("which", ["refresh", "start"])
+def test_each_warning_is_logged_exactly_once_at_warning_with_traceback(
+    monkeypatch, caplog, which
+):
+    """Both warnings — the failed refresh and the thread that cannot start — are logged
+    EXACTLY once, at ``WARNING`` on the ``meeting_api.app`` logger, with ``exc_info``
+    set. A duplicated, re-levelled or trace-less warning is a lie in the log the on-call
+    reads at 3am."""
+    import meeting_api.app as app_mod
+
+    _seed_stt_verdict({"ok": True, "status": 200}, age_s=_stt_ttl() + 1)
+    if which == "refresh":
+        def boom(spec, env):
+            raise ValueError("probe exploded")
+        monkeypatch.setattr(cp, "_run_probe", boom)
+        msg = "probe refresh failed"
+    else:
+        real_thread = threading.Thread
+
+        class StartFailsThread(real_thread):
+            def start(self):
+                if self.name == "meeting-api-config-probe-refresh":
+                    raise RuntimeError("can't start new thread")
+                return super().start()
+
+        monkeypatch.setattr(app_mod.threading, "Thread", StartFailsThread)
+        msg = "probe refresh could not start"
+    app = create_app()
+    client = TestClient(app, raise_server_exceptions=False)
+    with caplog.at_level(logging.WARNING, logger="meeting_api.app"):
+        assert client.get("/health").status_code == 200
+        assert wait_until(lambda: not app.state.probe_refresh_in_flight), (
+            "the refresh never finished"
+        )
+        time.sleep(0.1)
+    records = [r for r in caplog.records if msg in r.getMessage()]
+    assert len(records) == 1, (
+        f"expected exactly one {msg!r} warning, got {len(records)}"
+    )
+    record = records[0]
+    assert record.levelno == logging.WARNING
+    assert record.name == "meeting_api.app"
+    assert record.exc_info is not None, "the warning must carry its traceback"
 
 
 def test_unconfigured_capability_never_probes(monkeypatch):
@@ -462,6 +613,45 @@ def test_refresh_rechecks_env_state_before_probing(monkeypatch):
     assert calls == [], "a capability no longer configured must not be probed"
 
 
+@pytest.mark.parametrize("age_s", [1, "ttl_s-1"])
+def test_refresh_rechecks_freshness_before_it_bills(monkeypatch, age_s):
+    """The refresh-side twin of the row's freshness guard: ``_refresh_stale_probes``
+    calls ``_cached_probe`` WITHOUT ``force``, so the ttl rule is re-applied at run
+    time — a verdict that refreshed (or was seeded) fresh meanwhile is NOT re-billed,
+    and the cache entry is served untouched, the same object. This is the docstring's
+    "a verdict that refreshed meanwhile is not re-billed", driven directly like
+    ``test_stt_env_state_gates_the_refresh_itself``."""
+    import meeting_api.app as app_mod
+
+    ttl = _stt_ttl()
+    age = ttl - 1 if isinstance(age_s, str) else age_s
+    seeded = {"ok": True, "status": 200}
+    _seed_stt_verdict(seeded, age_s=age)
+    calls = []
+    monkeypatch.setattr(
+        cp, "_run_probe", lambda spec, env: calls.append(1) or {"ok": True}
+    )
+    app_mod._refresh_stale_probes(["stt"])
+    assert calls == [], "a fresh verdict must not be re-billed by the refresh"
+    assert cp._probe_cache["stt"]["result"] is seeded
+
+
+def test_refresh_still_bills_a_genuinely_stale_verdict_once(monkeypatch):
+    """Control for the freshness re-check: a genuinely stale verdict IS re-probed —
+    exactly once — so the fresh cases above cannot pass on a refresh that never
+    probes at all."""
+    import meeting_api.app as app_mod
+
+    _seed_stt_verdict({"ok": True, "status": 200}, age_s=_stt_ttl() + 1)
+    calls = []
+    monkeypatch.setattr(
+        cp, "_run_probe",
+        lambda spec, env: calls.append(1) or {"ok": True, "status": 200},
+    )
+    app_mod._refresh_stale_probes(["stt"])
+    assert calls == [1], f"expected exactly one refresh probe, got {calls}"
+
+
 def test_configured_capability_without_a_probe_never_schedules(monkeypatch):
     """``object_storage`` is ``configured`` but declares no ``probe`` — /health must not
     schedule a refresh for it (there is nothing to verify)."""
@@ -513,7 +703,10 @@ def test_stale_config_fault_verdict_still_demotes_while_refresh_runs(monkeypatch
         return {"ok": True, "status": 200}
 
     monkeypatch.setattr(cp, "_run_probe", blocking_probe)
-    client = _client()
+    app = create_app(
+        meeting_repo=InMemoryMeetingRepo(), runtime=FakeRuntimeClient()
+    )
+    client = TestClient(app)
     try:
         r = client.get("/health")
         assert r.status_code == 200
@@ -533,6 +726,9 @@ def test_stale_config_fault_verdict_still_demotes_while_refresh_runs(monkeypatch
         assert stt2["probe"]["kind"] == "unauthorized"
     finally:
         gate.set()
+    assert wait_until(lambda: not app.state.probe_refresh_in_flight), (
+        "the refresh never finished — the test must not return with it running"
+    )
 
 
 def test_refresh_thread_is_a_daemon(monkeypatch):
@@ -548,7 +744,10 @@ def test_refresh_thread_is_a_daemon(monkeypatch):
         return {"ok": True, "status": 200}
 
     monkeypatch.setattr(cp, "_run_probe", blocking_probe)
-    client = _client()
+    app = create_app(
+        meeting_repo=InMemoryMeetingRepo(), runtime=FakeRuntimeClient()
+    )
+    client = TestClient(app)
     try:
         assert client.get("/health").status_code == 200
         assert started.wait(timeout=5), "the stale verdict must start a refresh"
@@ -560,6 +759,9 @@ def test_refresh_thread_is_a_daemon(monkeypatch):
         assert refresh[0].daemon is True, "the refresh thread must be a daemon"
     finally:
         gate.set()
+    assert wait_until(lambda: not app.state.probe_refresh_in_flight), (
+        "the refresh never finished — the test must not return with it running"
+    )
 
 
 def test_livez_does_no_io(monkeypatch):
