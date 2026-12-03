@@ -98,6 +98,20 @@ def receiver() -> FakeReceiver:
     return FakeReceiver()
 
 
+def wait_until(predicate, timeout: float = 5.0, interval: float = 0.01) -> bool:
+    """Poll ``predicate`` until truthy or ``timeout`` seconds — for assertions about work a
+    daemon thread finishes AFTER the request that scheduled it has already returned (the
+    off-loop config.v1 probe refresh, L-2036)."""
+    import time as _t
+
+    deadline = _t.monotonic() + timeout
+    while _t.monotonic() < deadline:
+        if predicate():
+            return True
+        _t.sleep(interval)
+    return bool(predicate())
+
+
 # --- fakeredis -------------------------------------------------------------------------
 
 @pytest.fixture

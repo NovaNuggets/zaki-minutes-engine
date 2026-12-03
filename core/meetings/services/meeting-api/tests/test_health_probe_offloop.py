@@ -1,0 +1,413 @@
+"""L-2036 — /health never runs the STT probe on the event loop.
+
+The defect: ``health()`` called ``capability_health()`` synchronously, so once the ``stt``
+verdict aged past its ``ttl_s`` a single ``GET /health`` ran ``_run_probe`` →
+``urllib.request.urlopen`` ON the event loop — up to ``timeout_s`` (15s) during which EVERY
+request in the process waited, and a probe with a tighter timeout failed. These tests pin the
+fix: the row is served from ``_probe_cache`` while ONE refresh runs on a daemon thread
+(single-flight, ``finally``-cleared), the refresh writes the cache exactly as ``_cached_probe``
+does so the spawn gate sees it, and ``GET /livez`` answers with zero I/O for the chart's
+liveness probe.
+"""
+from __future__ import annotations
+
+import logging
+import threading
+import time
+
+import pytest
+from fastapi.testclient import TestClient
+
+from meeting_api import create_app
+from meeting_api import config_preflight as cp
+from meeting_api.bot_spawn.fakes import FakeRuntimeClient, InMemoryMeetingRepo
+
+from conftest import wait_until
+
+HEADERS = {"x-user-id": "7"}
+
+
+@pytest.fixture(autouse=True)
+def _admin_token(monkeypatch):
+    monkeypatch.setenv("ADMIN_TOKEN", "test-admin-token")
+
+
+@pytest.fixture(autouse=True)
+def _fresh_probe_cache():
+    cp._reset_probe_cache()
+    yield
+    cp._reset_probe_cache()
+
+
+def _stt_spec():
+    return cp.load_declaration()["capabilities"]["stt"]["probe"]
+
+
+def _stt_ttl() -> float:
+    return float(_stt_spec()["ttl_s"])
+
+
+def _seed_stt_verdict(result: dict, age_s: float) -> None:
+    """Put a verdict in ``_probe_cache`` ``age_s`` old — the way boot preflight or a past
+    /health poll left it."""
+    cp._probe_cache["stt"] = {"at": time.monotonic() - age_s, "result": result}
+
+
+def _client() -> TestClient:
+    return TestClient(
+        create_app(meeting_repo=InMemoryMeetingRepo(), runtime=FakeRuntimeClient())
+    )
+
+
+async def test_stale_probe_never_blocks_health_livez_or_a_second_health(monkeypatch):
+    """THE PIN (L-2036). RED on the base — the first ``GET /health`` runs the probe inline and
+    stalls ~10s — GREEN at head: every call returns in <1s while the refresh is blocked mid-
+    ``urlopen``, and exactly one ``_run_probe`` call happens for all three polls."""
+    import httpx
+
+    app = create_app()
+    _seed_stt_verdict({"ok": True, "status": 200}, age_s=_stt_ttl() + 1)
+    seeded_at = cp._probe_cache["stt"]["at"]
+    gate = threading.Event()
+    started = threading.Event()
+    calls = []
+
+    def blocking_probe(spec, env):
+        calls.append(1)
+        started.set()
+        gate.wait(timeout=10)
+        return {"ok": True, "status": 200}
+
+    monkeypatch.setattr(cp, "_run_probe", blocking_probe)
+
+    timings = {}
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+        ) as client:
+            t = time.monotonic()
+            r_health1 = await client.get("/health")
+            timings["GET /health #1"] = time.monotonic() - t
+            assert r_health1.status_code == 200
+            # the refresh is now inside the blocked probe — every call below must not wait for it
+            assert started.wait(timeout=5), "a stale verdict must start exactly one refresh"
+
+            t = time.monotonic()
+            r_livez = await client.get("/livez")
+            timings["GET /livez"] = time.monotonic() - t
+
+            t = time.monotonic()
+            r_health2 = await client.get("/health")
+            timings["GET /health #2"] = time.monotonic() - t
+    finally:
+        gate.set()
+
+    for label, elapsed in timings.items():
+        assert elapsed < 1.0, (
+            f"{label} took {elapsed:.2f}s — probe I/O must never ride the event loop"
+        )
+    assert r_livez.status_code == 200
+    assert r_livez.json() == {"status": "ok", "service": "meeting-api"}
+    assert r_health2.status_code == 200
+    # the refresh completed once the gate opened and wrote the cache exactly as _cached_probe does
+    assert wait_until(
+        lambda: cp._probe_cache["stt"]["at"] != seeded_at, timeout=5
+    ), "the refresh never wrote _probe_cache"
+    assert len(calls) == 1, f"three polls during one blocked probe ran {len(calls)} probes"
+
+
+def test_missing_verdict_serves_row_without_probe_then_refresh_reaches_spawn_gate(monkeypatch):
+    """Cold cache: the first /health serves the ``stt`` row WITHOUT ``probe`` and starts one
+    refresh; when it lands, ``_probe_cache`` holds the verdict exactly as ``_cached_probe``
+    writes it, so ``cached_probe_verdict`` — the spawn gate's oracle — sees the config fault
+    and ``POST /bots`` refuses (the test_config_contract.py seeded-cache shape, driven through
+    /health instead)."""
+    monkeypatch.delenv("ADMIN_API_URL", raising=False)
+    verdict = {
+        "ok": False,
+        "status": 401,
+        "kind": "unauthorized",
+        "reason": "unauthorized — the configured token was REJECTED by the endpoint",
+    }
+    monkeypatch.setattr(cp, "_run_probe", lambda spec, env: verdict)
+    client = _client()
+
+    r = client.get("/health")
+    assert r.status_code == 200
+    stt = r.json()["capabilities"]["stt"]
+    assert stt["state"] == cp.CONFIGURED
+    assert "probe" not in stt, "no verdict yet → the row must not invent one"
+
+    assert wait_until(lambda: cp._probe_cache.get("stt") is not None)
+    assert cp._probe_cache["stt"]["result"] is verdict
+    assert cp.cached_probe_verdict("stt")["kind"] == "unauthorized"
+
+    r2 = client.post(
+        "/bots",
+        headers=HEADERS,
+        json={"platform": "google_meet", "native_meeting_id": "cold-stt"},
+    )
+    assert r2.status_code == 503, r2.text
+    assert "REJECTED" in r2.json()["detail"]
+
+
+def test_fresh_verdict_is_served_and_never_starts_a_refresh(monkeypatch):
+    """A verdict inside ``ttl_s`` is served as today — and costs NOTHING: no refresh is
+    scheduled, so the metered round-trip is not re-billed per poll."""
+    import meeting_api.app as app_mod
+
+    _seed_stt_verdict({"ok": True, "status": 200}, age_s=1)
+    scheduled = []
+    monkeypatch.setattr(
+        app_mod, "_schedule_probe_refresh",
+        lambda app, names: scheduled.append(names),
+    )
+    calls = []
+    monkeypatch.setattr(
+        cp, "_run_probe", lambda spec, env: calls.append(1) or {"ok": True, "status": 200}
+    )
+    client = _client()
+    for _ in range(3):
+        r = client.get("/health")
+        assert r.status_code == 200
+        assert r.json()["capabilities"]["stt"]["probe"]["ok"] is True
+    time.sleep(0.3)
+    assert scheduled == [], "a fresh verdict must not schedule a refresh"
+    assert calls == [], "a fresh verdict must not schedule a billed re-probe"
+
+
+def test_verdict_exactly_at_ttl_boundary_is_stale(monkeypatch):
+    """Boundary: ``age == ttl_s`` is stale — the same ``< ttl`` freshness rule
+    ``_cached_probe`` applies — so the refresh is scheduled, not skipped."""
+    import meeting_api.app as app_mod
+
+    _seed_stt_verdict({"ok": True, "status": 200}, age_s=0)
+    fixed = time.monotonic()
+    cp._probe_cache["stt"]["at"] = fixed - _stt_ttl()
+    monkeypatch.setattr(time, "monotonic", lambda: fixed)
+    scheduled = []
+    monkeypatch.setattr(
+        app_mod, "_schedule_probe_refresh",
+        lambda app, names: scheduled.append(names),
+    )
+    client = _client()
+    r = client.get("/health")
+    assert r.status_code == 200
+    assert scheduled == [["stt"]], (
+        "a verdict exactly ttl_s old must schedule a refresh"
+    )
+
+
+def test_single_flight_while_a_refresh_is_blocked(monkeypatch):
+    """Several stale polls during ONE blocked probe start exactly ONE ``_run_probe`` — the
+    single-flight guard is what keeps a polling kubelet from billing a probe per request."""
+    _seed_stt_verdict({"ok": True, "status": 200}, age_s=_stt_ttl() + 1)
+    gate = threading.Event()
+    started = threading.Event()
+    calls = []
+
+    def blocking_probe(spec, env):
+        calls.append(1)
+        started.set()
+        gate.wait(timeout=10)
+        return {"ok": True, "status": 200}
+
+    monkeypatch.setattr(cp, "_run_probe", blocking_probe)
+    client = _client()
+    try:
+        for _ in range(3):
+            assert client.get("/health").status_code == 200
+        assert started.wait(timeout=5)
+        # still inside the block: every poll above was served from the stale verdict
+        assert len(calls) == 1
+    finally:
+        gate.set()
+    time.sleep(0.2)
+    assert len(calls) == 1, f"polls during one blocked probe ran {len(calls)} probes"
+
+
+def test_failed_refresh_clears_in_flight_and_the_next_stale_poll_retries(
+    monkeypatch, caplog
+):
+    """A refresh that raises clears the in-flight mark in ``finally`` — the next stale poll
+    may start another — and the failure is logged, never silent."""
+    _seed_stt_verdict({"ok": True, "status": 200}, age_s=_stt_ttl() + 1)
+    calls = []
+
+    def boom(spec, env):
+        calls.append(1)
+        raise RuntimeError("probe exploded")
+
+    monkeypatch.setattr(cp, "_run_probe", boom)
+    app = create_app()
+    client = TestClient(app)
+    with caplog.at_level(logging.WARNING, logger="meeting_api.app"):
+        assert client.get("/health").status_code == 200
+        assert wait_until(lambda: len(calls) == 1), "the refresh never ran the probe"
+        assert wait_until(lambda: not app.state.probe_refresh_in_flight), (
+            "a raised probe must clear the in-flight mark in finally"
+        )
+        assert client.get("/health").status_code == 200
+        assert wait_until(lambda: len(calls) == 2), (
+            "the next stale poll must be able to start another refresh"
+        )
+    assert any("probe refresh failed" in r.message for r in caplog.records), (
+        "a failed refresh must be logged"
+    )
+
+
+def test_unconfigured_capability_never_probes(monkeypatch):
+    """env state != ``configured`` → no probe, no refresh, no ``probe`` key — the expensive
+    billed round-trip only exists to verify a capability that is actually configured."""
+    import meeting_api.app as app_mod
+
+    monkeypatch.delenv("TRANSCRIPTION_SERVICE_URL", raising=False)
+    monkeypatch.delenv("TRANSCRIPTION_SERVICE_TOKEN", raising=False)
+    scheduled = []
+    monkeypatch.setattr(
+        app_mod, "_schedule_probe_refresh",
+        lambda app, names: scheduled.append(names),
+    )
+    calls = []
+    monkeypatch.setattr(
+        cp, "_run_probe", lambda spec, env: calls.append(1) or {"ok": True}
+    )
+    client = _client()
+    r = client.get("/health")
+    stt = r.json()["capabilities"]["stt"]
+    assert stt["state"] == cp.NOT_CONFIGURED
+    assert "probe" not in stt
+    time.sleep(0.3)
+    assert scheduled == [], "an unconfigured capability must never schedule a refresh"
+    assert calls == [], "an unconfigured capability must never start a probe"
+
+
+def test_refresh_rechecks_env_state_before_probing(monkeypatch):
+    """The refresh thread re-derives ``capability_states`` at run time: a capability that read
+    ``configured`` at poll time but is not by the time the thread runs is never probed."""
+    _seed_stt_verdict({"ok": True, "status": 200}, age_s=_stt_ttl() + 1)
+    states_calls = {"n": 0}
+
+    def flipping_states(env=None):
+        states_calls["n"] += 1
+        if states_calls["n"] == 1:
+            return {"stt": cp.CONFIGURED, "object_storage": cp.NOT_CONFIGURED}
+        return {"stt": cp.NOT_CONFIGURED, "object_storage": cp.NOT_CONFIGURED}
+
+    monkeypatch.setattr(cp, "capability_states", flipping_states)
+    calls = []
+    monkeypatch.setattr(
+        cp, "_run_probe", lambda spec, env: calls.append(1) or {"ok": True}
+    )
+    app = create_app()
+    client = TestClient(app)
+    assert client.get("/health").status_code == 200
+    assert wait_until(lambda: not app.state.probe_refresh_in_flight), (
+        "the refresh never finished"
+    )
+    assert calls == [], "a capability no longer configured must not be probed"
+
+
+def test_configured_capability_without_a_probe_never_schedules(monkeypatch):
+    """``object_storage`` is ``configured`` but declares no ``probe`` — /health must not
+    schedule a refresh for it (there is nothing to verify)."""
+    import meeting_api.app as app_mod
+
+    monkeypatch.setenv("MINIO_ACCESS_KEY", "ak")
+    monkeypatch.setenv("MINIO_SECRET_KEY", "sk")
+    _seed_stt_verdict({"ok": True, "status": 200}, age_s=1)  # stt fresh → only os could schedule
+    scheduled = []
+    monkeypatch.setattr(
+        app_mod, "_schedule_probe_refresh",
+        lambda app, names: scheduled.append(names),
+    )
+    client = _client()
+    r = client.get("/health")
+    assert r.status_code == 200
+    assert "probe" not in r.json()["capabilities"]["object_storage"]
+    assert scheduled == [], "a capability with no probe spec must not schedule a refresh"
+
+
+def test_refresh_skips_a_capability_with_no_probe_declared(monkeypatch):
+    """``_refresh_stale_probes`` re-reads the declaration: a CONFIGURED capability with no
+    ``probe`` spec is a no-op, never a crash inside ``_cached_probe``."""
+    import meeting_api.app as app_mod
+
+    monkeypatch.setenv("MINIO_ACCESS_KEY", "ak")
+    monkeypatch.setenv("MINIO_SECRET_KEY", "sk")
+    app_mod._refresh_stale_probes(["object_storage"])
+
+
+def test_stale_config_fault_verdict_still_demotes_while_refresh_runs(monkeypatch):
+    """A stale verdict is served AS IT STANDS: a config fault keeps the row ``misconfigured``
+    even while its refresh is in flight — a poll never greens a broken backend."""
+    _seed_stt_verdict(
+        {
+            "ok": False,
+            "status": 401,
+            "kind": "unauthorized",
+            "reason": "unauthorized — the configured token was REJECTED by the endpoint",
+        },
+        age_s=_stt_ttl() + 1,
+    )
+    gate = threading.Event()
+    started = threading.Event()
+
+    def blocking_probe(spec, env):
+        started.set()
+        gate.wait(timeout=10)
+        return {"ok": True, "status": 200}
+
+    monkeypatch.setattr(cp, "_run_probe", blocking_probe)
+    client = _client()
+    try:
+        r = client.get("/health")
+        assert r.status_code == 200
+        assert started.wait(timeout=5), "the stale verdict must start a refresh"
+        stt = r.json()["capabilities"]["stt"]
+        assert stt["state"] == cp.MISCONFIGURED
+        assert stt["probe"]["ok"] is False
+        assert stt["probe"]["kind"] == "unauthorized"
+    finally:
+        gate.set()
+
+
+def test_livez_does_no_io(monkeypatch):
+    """``GET /livez`` answers ``{"status": "ok", "service": "meeting-api"}`` with ZERO I/O:
+    capability health, the pipeline probe and redis are all rigged to explode — it still
+    answers 200 in <1s. It is the chart's liveness surface; ``/health`` stays readiness."""
+    import meeting_api.app as app_mod
+
+    def boom(*args, **kwargs):
+        raise AssertionError("livez must not touch health, pipeline or redis")
+
+    monkeypatch.setattr(cp, "capability_health", boom)
+    monkeypatch.setattr(cp, "capability_states", boom)
+    monkeypatch.setattr(app_mod, "_pipeline_health", boom)
+    monkeypatch.setattr(app_mod, "_capability_health_rows", boom)
+
+    app = create_app()
+    # wire the pipeline state so /health WOULD do work — livez must ignore all of it
+    app.state.pipeline_ticks = {"segment-consumer": time.monotonic()}
+    app.state.pipeline_redis = object()
+    app.state.pipeline_stream = "transcription_segments"
+    app.state.pipeline_group = "collector_group"
+    client = TestClient(app)
+
+    t = time.monotonic()
+    r = client.get("/livez")
+    elapsed = time.monotonic() - t
+    assert r.status_code == 200 and elapsed < 1.0, f"/livez took {elapsed:.2f}s"
+    assert r.json() == {"status": "ok", "service": "meeting-api"}
+
+
+def test_preflight_still_seeds_the_probe_cache_synchronously(monkeypatch):
+    """Boot is unchanged: ``preflight()`` probes synchronously (``force_probe``) BEFORE the
+    server serves and seeds ``_probe_cache`` — the spawn gate has a verdict from boot, not
+    from the first /health poll."""
+    verdict = {"ok": True, "status": 200}
+    monkeypatch.setattr(cp, "_run_probe", lambda spec, env: verdict)
+    report = cp.preflight()
+    assert report["capabilities"]["stt"]["probe"]["ok"] is True
+    assert cp._probe_cache["stt"]["result"] is verdict
+    assert cp.cached_probe_verdict("stt")["ok"] is True
