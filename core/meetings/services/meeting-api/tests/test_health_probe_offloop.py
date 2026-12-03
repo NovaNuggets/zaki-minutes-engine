@@ -151,12 +151,16 @@ def test_missing_verdict_serves_row_without_probe_then_refresh_reaches_spawn_gat
     assert "REJECTED" in r2.json()["detail"]
 
 
-def test_fresh_verdict_is_served_and_never_starts_a_refresh(monkeypatch):
+@pytest.mark.parametrize("age_s", [1, "ttl_s-1"])
+def test_fresh_verdict_is_served_and_never_starts_a_refresh(monkeypatch, age_s):
     """A verdict inside ``ttl_s`` is served as today — and costs NOTHING: no refresh is
-    scheduled, so the metered round-trip is not re-billed per poll."""
+    scheduled, so the metered round-trip is not re-billed per poll. The age sweep covers both
+    ends of the fresh range: just after a write and just before the ttl boundary."""
     import meeting_api.app as app_mod
 
-    _seed_stt_verdict({"ok": True, "status": 200}, age_s=1)
+    if isinstance(age_s, str):
+        age_s = _stt_ttl() - 1
+    _seed_stt_verdict({"ok": True, "status": 200}, age_s=age_s)
     scheduled = []
     monkeypatch.setattr(
         app_mod, "_schedule_probe_refresh",
@@ -226,6 +230,58 @@ def test_single_flight_while_a_refresh_is_blocked(monkeypatch):
     assert len(calls) == 1, f"polls during one blocked probe ran {len(calls)} probes"
 
 
+def test_thread_start_failure_clears_in_flight_and_the_next_stale_poll_retries(
+    monkeypatch, caplog
+):
+    """A ``Thread.start()`` failure between the in-flight mark and ``_run`` must clear the
+    mark under the lock: that stale poll still answers 200 from the cache, the next stale
+    poll starts exactly one refresh, and the landed verdict is what the spawn gate reads."""
+    import meeting_api.app as app_mod
+
+    _seed_stt_verdict({"ok": True, "status": 200}, age_s=_stt_ttl() + 1)
+    verdict = {"ok": True, "status": 200, "refreshed": True}
+    calls = []
+
+    def probe(spec, env):
+        calls.append(1)
+        return verdict
+
+    monkeypatch.setattr(cp, "_run_probe", probe)
+
+    real_thread = threading.Thread
+    failures = {"n": 1}
+
+    class FlakyThread(real_thread):
+        def start(self):
+            if failures["n"]:
+                failures["n"] -= 1
+                raise RuntimeError("can't start new thread")
+            return super().start()
+
+    monkeypatch.setattr(app_mod.threading, "Thread", FlakyThread)
+
+    app = create_app()
+    client = TestClient(app, raise_server_exceptions=False)
+    with caplog.at_level(logging.WARNING, logger="meeting_api.app"):
+        r1 = client.get("/health")
+    assert r1.status_code == 200, r1.text
+    assert app.state.probe_refresh_in_flight is False, (
+        "a failed Thread.start() must clear the in-flight mark"
+    )
+    assert calls == [], "a thread that never started must not run the probe"
+    assert any("probe refresh could not start" in r.message for r in caplog.records), (
+        "a failed Thread.start() must be logged once"
+    )
+
+    r2 = client.get("/health")
+    assert r2.status_code == 200, r2.text
+    assert wait_until(
+        lambda: cp.cached_probe_verdict("stt", max_age_s=_stt_ttl()) == verdict
+    ), "the next stale poll must start a refresh that lands the verdict"
+    assert calls == [1], f"expected exactly one refresh probe, got {calls}"
+    assert app.state.probe_refresh_in_flight is False
+
+
 def test_failed_refresh_clears_in_flight_and_the_next_stale_poll_retries(
     monkeypatch, caplog
 ):
@@ -236,7 +292,7 @@ def test_failed_refresh_clears_in_flight_and_the_next_stale_poll_retries(
 
     def boom(spec, env):
         calls.append(1)
-        raise RuntimeError("probe exploded")
+        raise OSError("probe exploded")
 
     monkeypatch.setattr(cp, "_run_probe", boom)
     app = create_app()

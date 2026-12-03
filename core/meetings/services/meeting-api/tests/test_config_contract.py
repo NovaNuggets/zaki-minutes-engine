@@ -156,7 +156,9 @@ def test_health_carries_capability_rows_additively(monkeypatch):
     # one off-loop refresh — let it land, then the verdict rides the row exactly as before.
     assert "probe" not in body["capabilities"]["stt"]
     assert wait_until(lambda: cp._probe_cache.get("stt") is not None)
-    body = client.get("/health").json()
+    r2 = client.get("/health")
+    assert r2.status_code == 200
+    body = r2.json()
     # the additive config.v1 rows (conftest sets the STT pair → configured)
     assert body["capabilities"]["stt"]["state"] == cp.CONFIGURED
     assert body["capabilities"]["stt"]["probe"]["ok"] is True

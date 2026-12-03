@@ -156,9 +156,11 @@ def _schedule_probe_refresh(app, names) -> None:
     """Start ONE probe refresh on a daemon thread — single-flight per app.
 
     The handler never waits for it. The in-flight mark is set BEFORE the thread starts and
-    cleared in ``finally``, so a probe that raises cannot wedge the next stale poll; while a
-    refresh is in flight further stale polls are served from the cache without scheduling
-    another billed round-trip.
+    cleared on every exit path: if building or starting the thread raises, the mark is
+    cleared under the lock and a warning is logged so /health still answers from the cache;
+    once the thread runs, its ``finally`` clears the mark, so a probe that raises cannot
+    wedge the next stale poll. While a refresh is in flight further stale polls are served
+    from the cache without scheduling another billed round-trip.
     """
     lock = app.state.probe_refresh_lock
     with lock:
@@ -175,9 +177,14 @@ def _schedule_probe_refresh(app, names) -> None:
             with lock:
                 app.state.probe_refresh_in_flight = False
 
-    threading.Thread(
-        target=_run, name="meeting-api-config-probe-refresh", daemon=True
-    ).start()
+    try:
+        threading.Thread(
+            target=_run, name="meeting-api-config-probe-refresh", daemon=True
+        ).start()
+    except BaseException:  # noqa: BLE001 — a thread that never starts must not wedge the mark
+        with lock:
+            app.state.probe_refresh_in_flight = False
+        log.warning("config.v1 probe refresh could not start", exc_info=True)
 
 
 def _refresh_stale_probes(names) -> None:
