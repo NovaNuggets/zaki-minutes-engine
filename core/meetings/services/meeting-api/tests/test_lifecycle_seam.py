@@ -875,7 +875,7 @@ def _run_general_sweep_prod(app, repo, runtime, *, stop_grace=45.0, active_grace
     ))
 
 
-@pytest.mark.parametrize("status", ["requested", "joining", "awaiting_admission"])
+@pytest.mark.parametrize("status", ["requested", "joining", "awaiting_admission", "needs_help"])
 def test_pre_active_with_live_bot_is_not_reaped(status):
     """THE DEFECT (L-0177): a PRE-ACTIVE meeting quiet past the active grace whose bot WORKLOAD IS
     ALIVE must NOT be reaped. Lobby silence is not evidence of death — it is what waiting looks
@@ -892,7 +892,7 @@ def test_pre_active_with_live_bot_is_not_reaped(status):
     assert repo._meetings[m["id"]]["status"] == status
 
 
-@pytest.mark.parametrize("status", ["requested", "joining", "awaiting_admission"])
+@pytest.mark.parametrize("status", ["requested", "joining", "awaiting_admission", "needs_help"])
 def test_pre_active_with_dead_workload_is_still_reaped(status):
     """The gate is PROBE-BEFORE-REAP, not never-reap: a pre-active meeting whose workload reached a
     TERMINAL state (positive evidence the bot exited) still converges to `failed` — otherwise a
@@ -908,7 +908,7 @@ def test_pre_active_with_dead_workload_is_still_reaped(status):
     assert repo._meetings[m["id"]]["status"] == "failed"
 
 
-@pytest.mark.parametrize("status", ["requested", "joining", "awaiting_admission"])
+@pytest.mark.parametrize("status", ["requested", "joining", "awaiting_admission", "needs_help"])
 def test_pre_active_without_a_workload_still_reaps_on_time(status):
     """No bot_container_id at all (the spawn never produced a workload): nothing live can be holding
     the meeting open, so the time-based reap still applies — unchanged by the gate."""
@@ -1047,7 +1047,7 @@ def test_stopping_untracked_past_window_escalates_too():
     assert runtime.deleted == []
 
 
-@pytest.mark.parametrize("status", ["requested", "joining", "awaiting_admission"])
+@pytest.mark.parametrize("status", ["requested", "joining", "awaiting_admission", "needs_help"])
 def test_pre_active_untracked_still_escalates_on_the_window(status):
     """L-0177 moved the pre-active statuses UNDER the liveness gate, which also moves where their
     404 is handled: an untracked pre-active workload now short-circuits at the probe instead of

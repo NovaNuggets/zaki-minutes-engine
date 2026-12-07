@@ -88,7 +88,12 @@ class TransitionSource(str, Enum):
 LEGAL_TRANSITIONS: Dict[Optional[BotStatus], frozenset[BotStatus]] = {
     None: frozenset({BotStatus.JOINING}),  # initial: a record's first event must be `joining`
     BotStatus.JOINING: frozenset(
-        {BotStatus.AWAITING_ADMISSION, BotStatus.ACTIVE, BotStatus.FAILED}
+        {
+            BotStatus.AWAITING_ADMISSION,
+            BotStatus.NEEDS_HELP,
+            BotStatus.ACTIVE,
+            BotStatus.FAILED,
+        }
     ),
     BotStatus.AWAITING_ADMISSION: frozenset(
         {BotStatus.ACTIVE, BotStatus.NEEDS_HELP, BotStatus.FAILED}

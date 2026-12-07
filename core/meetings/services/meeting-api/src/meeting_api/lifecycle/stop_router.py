@@ -56,11 +56,15 @@ def _resolve_user_id(x_user_id: Optional[str]) -> int:
         raise HTTPException(status_code=401, detail="Invalid user identity")
 
 
-# Statuses where the bot is still BOOTING — it has not yet subscribed to its command channel, so the
-# fire-and-forget leave below can be LOST (the POST→immediate-DELETE orphan). For these we ALSO tear the
-# workload down directly. An `active`/`needs_help` bot IS listening → trust the graceful leave (so it
-# finalizes its recording cleanly); the reconcile loop is the backstop if it never completes.
-_BOOTING_STATUSES = {"requested", "joining", "awaiting_admission"}
+# Statuses where the bot has NOT yet reached the meeting — it is still booting or waiting
+# outside the door (`needs_help` is the admission-wait escalation, still pre-admission). The
+# fire-and-forget leave below can be LOST on such a bot, and `stopping` must NOT be written over
+# the stage it reached (#807) — every downstream reader would then conclude it had been live.
+# For these we ALSO tear the workload down directly: a pre-admission bot has nothing to
+# finalize, so the guaranteed kill IS the stop. An `active` bot IS listening → trust the graceful
+# leave (so it finalizes its recording cleanly); the reconcile loop is the backstop if it never
+# completes.
+_PRE_ADMISSION_STATUSES = {"requested", "joining", "awaiting_admission", "needs_help"}
 
 # The sealed api.v1 `Platform` enum — the DELETE path param is typed as this enum in the contract, so an
 # unsupported platform is a VALIDATION error (422), not a missing-resource (404). Mirrors the POST /bots
@@ -112,18 +116,18 @@ def build_stop_router(repo: MeetingRepo, publisher: CommandPublisher, runtime=No
         # `stopping` is written ONLY over a status where the bot actually reached the meeting. It means
         # "a live bot is being asked to leave", and the whole terminal chain reads it that way:
         # `reconcile._WAS_ACTIVE_STATUSES` completes it, and `machine._PERSISTED_STATUS_TO_BOTSTATUS`
-        # rehydrates it as ACTIVE. Writing it over a PRE-ACTIVE status (a bot still in the waiting room)
-        # destroyed the only record of the stage the bot died in, and every downstream reader then
-        # concluded the bot had been live — so a bot that was never admitted was persisted as
-        # `completed` with zero transcript, via an `awaiting_admission → completed` edge the state
-        # machine does not even consider legal (#807). A pre-active bot has nothing to leave: its
-        # workload is torn down directly below, and the terminal is attributed to the stage it really
-        # reached.
+        # rehydrates it as ACTIVE. Writing it over a PRE-ADMISSION status (a bot still in the waiting
+        # room, or escalated to `needs_help`) destroyed the only record of the stage the bot died in,
+        # and every downstream reader then concluded the bot had been live — so a bot that was never
+        # admitted was persisted as `completed` with zero transcript, via an `awaiting_admission →
+        # completed` edge the state machine does not even consider legal (#807). A pre-admission bot
+        # has nothing to leave: its workload is torn down directly below, and the terminal is
+        # attributed to the stage it really reached.
         sessions = await repo.list_sessions(meeting_id=meeting_id)
         if sessions:
             await repo.update_meeting_status(
                 session_uid=sessions[-1],
-                status=status if status in _BOOTING_STATUSES else "stopping",
+                status=status if status in _PRE_ADMISSION_STATUSES else "stopping",
                 data={"stop_requested": True},
             )
         # Publish the leave command — an ACTIVE (listening) bot honours it, leaves, emits its terminal event.
@@ -131,9 +135,10 @@ def build_stop_router(repo: MeetingRepo, publisher: CommandPublisher, runtime=No
             leave_command_channel(meeting_id), json.dumps(leave_command_payload(meeting_id))
         )
         # GUARANTEE no orphan: a stop must not rely solely on a fire-and-forget command the bot may never
-        # receive. A BOOTING bot (status in _BOOTING_STATUSES) has likely not subscribed yet → directly
-        # tear its workload down (it has nothing to finalize). Best-effort: logged, never fails the stop.
-        if runtime is not None and bot_container_id and status in _BOOTING_STATUSES:
+        # receive. A PRE-ADMISSION bot (status in _PRE_ADMISSION_STATUSES) has likely not subscribed yet
+        # → directly tear its workload down (it has nothing to finalize). Best-effort: logged, never
+        # fails the stop.
+        if runtime is not None and bot_container_id and status in _PRE_ADMISSION_STATUSES:
             try:
                 await runtime.delete_workload(bot_container_id)
             except Exception as e:  # noqa: BLE001 — teardown is best-effort; the reconcile loop backstops

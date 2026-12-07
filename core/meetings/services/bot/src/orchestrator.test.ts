@@ -125,6 +125,37 @@ async function main(): Promise<void> {
     check('join-error: events conform', allConform(lc.events));
   }
 
+  // ── blocked at JOINING → needs_help → admitted (ADR-0022 / L-0164) ──
+  // A bot stuck before the lobby state resolves (e.g. a members-only room, #592) reports
+  // `needs_help` while still `joining`. lifecycle.v1 gained the `joining → needs_help`
+  // edge for exactly this; without it the emit guard rejects the report and the Hub
+  // never learns the bot needs a hand.
+  {
+    const lc = recordingSink();
+    const join: JoinDriver = {
+      async join(report) {
+        await report('needs_help');   // escalation BEFORE awaiting_admission — from `joining`
+        await report('active');       // help arrived: needs_help → active is the sealed edge
+        return 'admitted';
+      },
+      onRemoval() { return () => { /* */ }; },
+      async leave() { /* */ },
+      async withdraw() { /* */ },
+    };
+    let fireLeave: (a: { action: 'leave' }) => void = () => {};
+    const o = createOrchestrator(inv(), { lifecycle: lc, join, pipeline: noopPipeline(), acts: noopActs((f) => { fireLeave = f; }) });
+    const runP = o.run();
+    setTimeout(() => fireLeave({ action: 'leave' }), 5);
+    const res = await runP;
+    check('needs_help@joining: completed', res.status === 'completed');
+    check('needs_help@joining: reported, legal sequence',
+      JSON.stringify(seq(lc.events)) === JSON.stringify(
+        ['joining', 'needs_help', 'active', 'completed']),
+      JSON.stringify(seq(lc.events)));
+    check('needs_help@joining: every transition legal', allLegal(seq(lc.events)));
+    check('needs_help@joining: every event conforms', allConform(lc.events), ajv.errorsText(validateLifecycle.errors));
+  }
+
   // ── admission rejected → failed(awaiting_admission/awaiting_admission_rejected) ──
   {
     const lc = recordingSink();

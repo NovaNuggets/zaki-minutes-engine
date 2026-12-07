@@ -99,7 +99,7 @@ jobs:
           MEETING_API_TEST_DATABASE_URL: postgresql+asyncpg://postgres:postgres@localhost:55432/postgres
         run: >-
           uv run --with 'sqlalchemy[asyncio]==2.0.36' --with 'asyncpg==0.30.0'
-          pytest -q tests/test_update_planned_meeting_pg.py tests/test_single_flight.py
+          pytest -q tests/test_update_planned_meeting_pg.py tests/test_single_flight.py tests/test_zaki_control_needs_help_pg.py
 
   node:
     runs-on: ubuntu-latest

@@ -91,18 +91,20 @@ async def test_the_lifetime_cap_is_the_only_capture_timeout():
 
 
 async def test_a_capture_abandoned_in_the_lobby_did_not_end_a_meeting():
-    """`stopped` — the most common `completion_reason` in live data — is stage-dependent.
+    """`stopped` landing `failed` pre-active is an INFRA kill in the lobby — ours, not the host's.
 
-    All 5 live `stopped` failures are PRE-ACTIVE with `start_time` NULL (4 at `awaiting_admission`,
-    1 at `joining`): the user cancelled while the bot was still outside the door.
-    `meeting_ended_early` renders as "The meeting ended before the capture could start", which
-    asserts an ending for a meeting that never began — wrong in the most misleading direction.
-    Only a `stopped` that reached `active` is a real early end.
+    A person's stop never reaches this path: `classify_user_stop` lands it `completed(stopped)`
+    (L-0165) and the sealed graph reaches `completed` from every pre-admission state
+    (ADR-0022). What remains here is a `failed` + `stopped` row — a workload lost in the waiting
+    room by something other than the person (node drain, operator delete) — which is the same
+    lost-workload class as `left_alone` / `startup_alone`: `upstream_unavailable`, never
+    `join_denied` (that code would blame the host for our loss). `meeting_ended_early` still
+    belongs only to a `stopped` that reached `active`.
     """
     for stage, from_state in (("awaiting_admission", "awaiting_admission"), ("joining", "joining")):
         assert await _failed_via_lifecycle(
             {"completion_reason": "stopped", "failure_stage": stage}, from_state=from_state
-        ) == "join_denied", stage
+        ) == "upstream_unavailable", stage
     assert await _failed_via_lifecycle(
         {"completion_reason": "stopped", "failure_stage": "active"}, from_state="active"
     ) == "meeting_ended_early"
@@ -119,11 +121,11 @@ def test_every_live_failure_row_translates_to_a_specific_code():
         ("staging", "awaiting_admission_timeout", "awaiting_admission", "join_denied"),
         ("staging", "awaiting_admission_timeout", "awaiting_admission", "join_denied"),
         ("staging", "awaiting_admission_timeout", "awaiting_admission", "join_denied"),
-        ("staging", "stopped", "awaiting_admission", "join_denied"),
-        ("staging", "stopped", "awaiting_admission", "join_denied"),
-        ("staging", "stopped", "awaiting_admission", "join_denied"),
-        ("staging", "stopped", "awaiting_admission", "join_denied"),
-        ("staging", "stopped", "joining", "join_denied"),
+        ("staging", "stopped", "awaiting_admission", "upstream_unavailable"),
+        ("staging", "stopped", "awaiting_admission", "upstream_unavailable"),
+        ("staging", "stopped", "awaiting_admission", "upstream_unavailable"),
+        ("staging", "stopped", "awaiting_admission", "upstream_unavailable"),
+        ("staging", "stopped", "joining", "upstream_unavailable"),
         ("prod", "awaiting_admission_timeout", "awaiting_admission", "join_denied"),
         ("prod", "left_alone", "requested", "upstream_unavailable"),
     ]
@@ -227,12 +229,12 @@ def test_a_bare_failure_stage_is_not_a_cause():
 
 
 def test_a_bot_asking_for_help_is_not_a_failed_capture():
-    """`meetings.status` is a SUPERSET of the control graph, and the mis-read would be permanent.
+    """`meetings.status` carries `needs_help` under its own name — it is not aliased away.
 
-    `needs_help` is a live bot escalating while it waits to be admitted.  The read path has no name
-    for it, falls into the unknown branch, and reports the capture as `failed` / `internal_failure`
-    — which the settlement path then writes back onto the row, making the generic code permanent for
-    a capture that was never even finished.
+    `needs_help` is a live bot escalating while it waits to be admitted. Before ADR-0022 the read
+    path had no name for it, aliased it to `awaiting_admission`, and would have reported a LIVE
+    capture as `failed` / `internal_failure` — which the settlement path then writes back onto
+    the row, making the generic code permanent for a capture that was never even finished.
 
     LATENT, NOT OBSERVED: `needs_help` has never occurred in prod or staging, so it contributed
     nothing to the measured failure rate.  Guarded because it is reachable and the damage is
@@ -251,7 +253,7 @@ def test_a_bot_asking_for_help_is_not_a_failed_capture():
 
     capture = SqlAlchemyControlStore._capture_from_row(row)
 
-    assert capture.state == "awaiting_admission"
+    assert capture.state == "needs_help"
     assert capture.failure_code is None
 
 
@@ -261,43 +263,43 @@ def test_an_explicit_sealed_code_is_honoured():
     assert failure_code_from_meeting_data({"failure_code": "boom"}) is None
 
 
-# ── L-0165: the engine records a lobby cancellation `completed(stopped)`; the Hub's graph cannot ──
+# ── ADR-0022: the engine records a lobby cancellation `completed(stopped)` and the Hub is told ──
+# ── `completed` — the sealed graph reaches it from every pre-admission state now ─────────────────
 
 
 def _lobby_cancellation_row() -> dict:
-    """The row L-0165 writes for a capture the user stopped before admission: not a failure in the
-    engine (`completed`, reason `stopped`), with the stage it reached kept so it is never mistaken
-    for a run that delivered a meeting."""
+    """The row the engine writes for a capture the user stopped before admission: not a failure
+    (`completed`, reason `stopped`), with the stage it reached kept so it is never mistaken for
+    a run that delivered a meeting."""
     return _meeting(
         {"completion_reason": "stopped", "failure_stage": "awaiting_admission", "stop_requested": True},
         status="completed",
     )
 
 
-async def test_a_lobby_cancellation_still_reaches_the_hub_as_the_same_failed_join_denied():
-    """`zaki-control.v1` reaches `completed` only through `active` — its graph has no non-failure
-    terminal before admission (`_ADJACENCY`, pinned by the conformance suite). So the engine's
-    `completed(stopped)` for a lobby cancellation must not be forwarded as `completed`: the
-    adjacency guard would drop it and the Hub's capture would sit at `awaiting_admission` forever,
-    never settling. The Hub is told what it was told before L-0165 — `failed` / `join_denied` —
-    until the contract gains the edge."""
+async def test_a_lobby_cancellation_reaches_the_hub_as_completed():
+    """A person's stop before admission ends `completed(stopped)` and the Hub is told `completed`.
+
+    ADR-0022 gave the sealed graph a `completed` edge from every pre-admission state, so the
+    terminal is forwarded as-is — never `failed`/`join_denied`, never `active`, never `stopping`.
+    """
     store, dispatcher = _dispatcher("awaiting_admission")
     await dispatcher.record_lifecycle(_lobby_cancellation_row(), state="completed")
     capture = store.captures["cap-1"]
-    assert capture.state == "failed", "the terminal was dropped by the adjacency guard — Hub stranded"
-    assert capture.failure_code == "join_denied"
+    assert capture.state == "completed"
+    assert capture.failure_code is None
 
 
 async def test_a_lobby_cancellation_replayed_by_recovery_takes_the_same_path():
-    """Crash recovery replays a row's terminal from the Hub's `requested`. A `completed` row walks
-    `joining → active → completed` and would assert an `active` that never happened; the lobby
-    cancellation replays as the same `failed` / `join_denied` the live path reports."""
+    """Crash recovery replays a row's terminal from the Hub's `requested`. A `completed` row that
+    stopped BEFORE admission walks only the stages it reached — `joining → awaiting_admission →
+    completed` here — and must never replay through `active`, which the capture never was."""
     store, dispatcher = _dispatcher("requested")
     store.reconcile_meetings = [_lobby_cancellation_row()]
     assert await dispatcher.reconcile_once() == 1
     capture = store.captures["cap-1"]
-    assert capture.state == "failed"
-    assert capture.failure_code == "join_denied"
+    assert capture.state == "completed"
+    assert capture.failure_code is None
 
 
 async def test_a_completion_that_went_active_is_still_forwarded_as_completed():
