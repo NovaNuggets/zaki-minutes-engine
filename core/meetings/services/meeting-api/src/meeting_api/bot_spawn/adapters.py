@@ -144,7 +144,7 @@ class SqlAlchemyMeetingRepo:
             m.end_time = None
             m.bot_container_id = None
             data = dict(m.data) if isinstance(m.data, dict) else {}
-            for k in ("completion_reason", "failure_stage"):
+            for k in ("completion_reason", "failure_stage", "stop_requested"):
                 data.pop(k, None)
             m.data = data
             flag_modified(m, "data")

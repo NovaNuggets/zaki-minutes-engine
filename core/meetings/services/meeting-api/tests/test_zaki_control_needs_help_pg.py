@@ -21,14 +21,19 @@ What is pinned here — each bullet names the mutant it kills:
 - recovery of a ``completed(stopped)`` pre-admission row emits ``completed`` and
   NEVER ``active``/``failed`` — kills "let recovery replay through active" and
   "put the hub_state_for rewrite back" (which would strand the capture: every
-  replayed step is adjacency-refused against the live ``completed`` read).
+  replayed step is adjacency-refused against the live ``completed`` read);
+- ``reopen_meeting`` clears ``stop_requested`` — kills the mutant that drops the
+  clear from the SQL adapter (a continued run's live lobby bot, quiet past
+  ``stop_grace``, would be deleted by the sweep as if it had been stopped).
 """
 from __future__ import annotations
 
+import logging
 import os
 import secrets
 from datetime import datetime, timezone
 
+import httpx
 import pytest
 
 pytest.importorskip(
@@ -41,19 +46,23 @@ pytestmark = pytest.mark.skipif(
     reason="real-Postgres conformance for ADR-0022; set MEETING_API_TEST_DATABASE_URL to run",
 )
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.orm.attributes import flag_modified
 
+from meeting_api import create_app
 from meeting_api.bot_spawn.adapters import SqlAlchemyMeetingRepo
 from meeting_api.bot_spawn.fakes import FakeRuntimeClient
 from meeting_api.bot_spawn.ports import DuplicateMeeting
 from meeting_api.capture.service import withdraw_capture
+from meeting_api.lifecycle import reconcile as reconcile_mod
 from meeting_api.lifecycle.stop_router import InMemoryCommandPublisher
 from meeting_api.sessions.models import Base, Meeting, MeetingSession
 from meeting_api.zaki_control.adapters import SqlAlchemyControlStore
 from meeting_api.zaki_control.callbacks import ControlCallbackDispatcher
 from meeting_api.zaki_control.ports import Capture, Subject
+
+from test_adr22_stop_backstop import LC, _HubCallbackRecorder, _post_lifecycle
 
 TENANT = "tenant-pg"
 USER = 4_242_424
@@ -119,6 +128,20 @@ async def _meeting_row(sf, meeting_id: int) -> dict:
             "id": m.id, "status": m.status, "data": dict(m.data or {}),
             "end_time": m.end_time,
         }
+
+
+async def _age_meeting(sf, meeting_id: int) -> None:
+    """Move ``updated_at`` to ~60 s ago so the production grace split sees the row."""
+    async with sf() as db:
+        res = await db.execute(
+            text(
+                "UPDATE meetings SET updated_at = (now() at time zone 'utc') "
+                "- interval '60 seconds' WHERE id = :meeting_id"
+            ),
+            {"meeting_id": meeting_id},
+        )
+        assert res.rowcount == 1
+        await db.commit()
 
 
 async def _set_terminal(sf, meeting_id: int, *, stage: str) -> dict:
@@ -369,6 +392,116 @@ async def test_pg_needs_help_counts_as_a_live_bot_for_delete_lookup_dedup_and_ca
             await repo.create_meeting_guarded(
                 user_id=user_id, platform="google_meet",
                 native_meeting_id=native, data={},
+            )
+    finally:
+        await _cleanup(engine, seeded)
+        await engine.dispose()
+
+
+async def test_pg_continued_run_after_a_lobby_stop_does_not_inherit_stop_requested(
+    monkeypatch,
+):
+    """q4 on the production SQL store: a meeting stopped at ``awaiting_admission``
+    and then continued must not keep ``data.stop_requested`` into run 2 — the
+    backstop would otherwise treat the live lobby bot as already-stopped and
+    delete it after ``stop_grace``."""
+    monkeypatch.setenv("ADMIN_TOKEN", "test-admin-token")
+    engine = _engine()
+    seeded: list[int] = []
+    try:
+        await _schema(engine)
+        sf = async_sessionmaker(engine, expire_on_commit=False)
+        repo = SqlAlchemyMeetingRepo(sf)
+        runtime = FakeRuntimeClient()
+        hub = _HubCallbackRecorder()
+        app = create_app(
+            meeting_repo=repo,
+            runtime=runtime,
+            command_publisher=InMemoryCommandPublisher(),
+            zaki_control_callback=hub,
+        )
+        user_id = USER + 2  # dedicated user: the CI database is shared by the PG step
+        headers = {"x-user-id": str(user_id)}
+        native = f"{NATIVE}-continue-{secrets.token_hex(4)}"
+        body = {"platform": "google_meet", "native_meeting_id": native}
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            r = await client.post("/bots", headers=headers, json=body)
+            assert r.status_code == 201, r.text
+            meeting_id = r.json()["id"]
+            seeded.append(meeting_id)
+
+            sids = await repo.list_sessions(meeting_id=meeting_id)
+            first_session = sids[-1]
+            first = await repo.find_latest(user_id, "google_meet", native)
+            assert first and first["bot_container_id"]
+            first_workload = first["bot_container_id"]
+
+            for status in ("joining", "awaiting_admission"):
+                landed = await client.post(
+                    LC, json={"connection_id": first_session, "status": status}
+                )
+                assert landed.status_code == 200, landed.text
+            stopped = await client.delete(
+                f"/bots/google_meet/{native}", headers=headers
+            )
+            assert stopped.status_code == 200, stopped.text
+            destroyed = await client.post(
+                "/runtime/callback",
+                json={"workloadId": first_workload, "state": "destroyed"},
+            )
+            assert destroyed.status_code == 200, destroyed.text
+
+            row = await _meeting_row(sf, meeting_id)
+            assert row["status"] == "completed"
+            assert row["data"].get("completion_reason") == "stopped"
+            hub_before = len(hub.calls)
+
+            continued = await client.post(
+                "/bots", headers=headers, json={**body, "continue_meeting": True}
+            )
+            assert continued.status_code == 201, continued.text
+            assert continued.json()["id"] == meeting_id
+
+            sids = await repo.list_sessions(meeting_id=meeting_id)
+            second_session = sids[-1]
+            second = await repo.find_latest(user_id, "google_meet", native)
+            assert second and second["bot_container_id"]
+            second_workload = second["bot_container_id"]
+            assert second_session != first_session
+            assert second_workload != first_workload
+
+            for status in ("joining", "awaiting_admission"):
+                landed = await client.post(
+                    LC, json={"connection_id": second_session, "status": status}
+                )
+                assert landed.status_code == 200, landed.text
+            row = await _meeting_row(sf, meeting_id)
+            assert row["status"] == "awaiting_admission"
+
+            await _age_meeting(sf, meeting_id)
+
+            # The sweep lists every stale row in the database, so assert on this row only.
+            await reconcile_mod.reconcile_stale_nonterminal_sweep(
+                repo,
+                runtime,
+                _post_lifecycle(app),
+                stop_grace=45.0,
+                active_grace=300.0,
+                log=logging.getLogger("test.zaki_control_needs_help_pg"),
+            )
+
+            row = await _meeting_row(sf, meeting_id)
+            assert second_workload not in runtime.deleted, (
+                "the sweep killed a live lobby bot nobody stopped"
+            )
+            assert row["status"] == "awaiting_admission"
+            assert "stop_requested" not in row["data"]
+            assert not any(
+                mid == meeting_id and state in {"completed", "failed"}
+                for mid, state in hub.calls[hub_before:]
             )
     finally:
         await _cleanup(engine, seeded)

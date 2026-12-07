@@ -219,7 +219,7 @@ class InMemoryMeetingRepo:
         row["end_time"] = None
         row["bot_container_id"] = None
         # Clear the prior terminal attribution but KEEP the row + its transcripts/recordings.
-        for k in ("completion_reason", "failure_stage"):
+        for k in ("completion_reason", "failure_stage", "stop_requested"):
             row["data"].pop(k, None)
         self.reopened.append(meeting_id)
         return dict(row)

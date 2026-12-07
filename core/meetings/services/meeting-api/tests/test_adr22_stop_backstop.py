@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from fastapi.testclient import TestClient
@@ -33,6 +34,16 @@ from test_zaki_control import NOW, SECRET, SUBJECT, _capture, _ensure, _headers
 
 LC = "/bots/internal/callback/lifecycle"
 LOG = logging.getLogger("test.adr22.backstop")
+
+
+class _HubCallbackRecorder:
+    """Records the lifecycle→Hub callback seam for meetings with no control capture."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[object, str]] = []
+
+    async def record_lifecycle(self, meeting_row: dict, *, state: str) -> None:
+        self.calls.append((meeting_row.get("id"), state))
 
 # lifecycle paths the Hub's stop_capture can land on, keyed by the stage reached.
 PATHS = {
@@ -151,6 +162,117 @@ def _stop_capture(client: TestClient, capture_id: str) -> object:
             "capture_id": capture_id,
         },
     )
+
+
+def _age_row(row: dict, seconds: float = 60.0) -> None:
+    row["updated_at"] = (
+        datetime.now(timezone.utc) - timedelta(seconds=seconds)
+    ).isoformat()
+
+
+def _continued_run_after_stop(monkeypatch, *, stop_active_bot: bool) -> None:
+    """A meeting stopped once, then continued, must not inherit the old stop.
+
+    Run 1 ends ``completed(stopped)``; run 2 walks to ``awaiting_admission`` and
+    sits quiet for 60 s. At production graces (``stop_grace`` 45,
+    ``active_grace`` 300) one sweep must leave the live lobby bot alone.
+    """
+    monkeypatch.setenv("ADMIN_TOKEN", "test-admin-token")
+    repo, runtime = InMemoryMeetingRepo(), FakeRuntimeClient()
+    hub = _HubCallbackRecorder()
+    app = create_app(
+        meeting_repo=repo,
+        runtime=runtime,
+        command_publisher=InMemoryCommandPublisher(),
+        zaki_control_callback=hub,
+    )
+    client = TestClient(app)
+    headers = {"x-user-id": "7"}
+    body = {"platform": "google_meet", "native_meeting_id": "abc-defg-hij"}
+
+    r = client.post("/bots", headers=headers, json=body)
+    assert r.status_code == 201, r.text
+    meeting_id = r.json()["id"]
+    first_session = repo.sessions[-1]["session_uid"]
+    first_workload = repo._meetings[meeting_id]["bot_container_id"]
+    assert first_workload
+
+    if stop_active_bot:
+        _walk(client, first_session, ["joining", "awaiting_admission", "active"])
+        stopped = client.delete(
+            "/bots/google_meet/abc-defg-hij", headers=headers
+        )
+        assert stopped.status_code == 200, stopped.text
+        landed = client.post(
+            LC,
+            json={
+                "connection_id": first_session,
+                "status": "completed",
+                "completion_reason": "stopped",
+            },
+        )
+        assert landed.status_code == 200, landed.text
+    else:
+        _walk(client, first_session, ["joining", "awaiting_admission"])
+        stopped = client.delete(
+            "/bots/google_meet/abc-defg-hij", headers=headers
+        )
+        assert stopped.status_code == 200, stopped.text
+        landed = client.post(
+            "/runtime/callback",
+            json={"workloadId": first_workload, "state": "destroyed"},
+        )
+        assert landed.status_code == 200, landed.text
+
+    row = repo._meetings[meeting_id]
+    assert row["status"] == "completed"
+    assert row["data"].get("completion_reason") == "stopped"
+    hub_before = len(hub.calls)
+
+    continued = client.post(
+        "/bots", headers=headers, json={**body, "continue_meeting": True}
+    )
+    assert continued.status_code == 201, continued.text
+    assert continued.json()["id"] == meeting_id
+    second_session = repo.sessions[-1]["session_uid"]
+    second_workload = repo._meetings[meeting_id]["bot_container_id"]
+    assert second_session != first_session
+    assert second_workload and second_workload != first_workload
+
+    _walk(client, second_session, ["joining", "awaiting_admission"])
+    row = repo._meetings[meeting_id]
+    assert row["status"] == "awaiting_admission"
+    _age_row(row, 60)
+
+    n = asyncio.run(
+        _sweep_once(
+            repo,
+            runtime,
+            _post_lifecycle(app),
+            stop_grace=45.0,
+            active_grace=300.0,
+        )
+    )
+
+    row = repo._meetings[meeting_id]
+    assert second_workload not in runtime.deleted, "the sweep killed a live lobby bot nobody stopped"
+    assert row["status"] == "awaiting_admission"
+    assert "stop_requested" not in row["data"]
+    assert not any(
+        state in {"completed", "failed"}
+        for _meeting_id, state in hub.calls[hub_before:]
+    )
+    assert n == 0
+
+
+def test_continued_run_after_lobby_stop_does_not_inherit_stop_requested(monkeypatch):
+    """q4: run 1 stopped by DELETE /bots at ``awaiting_admission``."""
+    _continued_run_after_stop(monkeypatch, stop_active_bot=False)
+
+
+def test_continued_run_after_active_stop_does_not_inherit_stop_requested(monkeypatch):
+    """q4b: run 1 is the ordinary stop of an ``active`` bot."""
+    _continued_run_after_stop(monkeypatch, stop_active_bot=True)
 
 
 # ── defect 1: the stop's backstop retries a failed teardown ────────────────────
