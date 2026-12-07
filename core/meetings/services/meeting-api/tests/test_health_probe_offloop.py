@@ -11,6 +11,7 @@ liveness probe.
 """
 from __future__ import annotations
 
+import http.server
 import logging
 import threading
 import time
@@ -650,6 +651,69 @@ def test_refresh_still_bills_a_genuinely_stale_verdict_once(monkeypatch):
     )
     app_mod._refresh_stale_probes(["stt"])
     assert calls == [1], f"expected exactly one refresh probe, got {calls}"
+
+
+def test_refresh_sends_the_declared_request_with_the_live_env(monkeypatch):
+    """The refresh's probe request itself, end to end: every other refresh test stubs
+    ``_run_probe`` with a lambda that ignores ``(spec, env)``, so nothing pinned WHICH url,
+    bearer or body the off-loop refresh sends. This drives ``GET /health``'s refresh through
+    the REAL ``_run_probe`` → ``_http_probe`` → ``urlopen`` against a loopback backend that
+    answers like a real one — 404 off the declared path, 401 without a bearer, else 200 —
+    and asserts the request on the wire: exactly one POST, to the declared path, carrying
+    the bearer and the audio body, which lands the fresh verdict the spawn gate reads."""
+    seen = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            seen.append(
+                (self.path, bool(self.headers.get("Authorization")), len(body))
+            )
+            code = (
+                404
+                if self.path != "/v1/audio/transcriptions"
+                else (401 if not self.headers.get("Authorization") else 200)
+            )
+            self.send_response(code)
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        monkeypatch.setenv(
+            "TRANSCRIPTION_SERVICE_URL",
+            f"http://127.0.0.1:{srv.server_address[1]}",
+        )
+        monkeypatch.setenv("TRANSCRIPTION_SERVICE_TOKEN", "tok")
+        ttl = _stt_ttl()
+        _seed_stt_verdict({"ok": True, "status": 200}, age_s=ttl + 1)
+        app = create_app(
+            meeting_repo=InMemoryMeetingRepo(), runtime=FakeRuntimeClient()
+        )
+        client = TestClient(app)
+        assert client.get("/health").status_code == 200
+        assert wait_until(lambda: not app.state.probe_refresh_in_flight), (
+            "the refresh never finished"
+        )
+        assert len(seen) == 1, seen
+        path, has_bearer, n = seen[0]
+        assert path == "/v1/audio/transcriptions"
+        assert has_bearer
+        assert n > 1000  # the audio body, not an empty POST
+        row = client.get("/health").json()["capabilities"]["stt"]
+        assert row == {"state": "configured", "probe": {"ok": True, "status": 200}}
+        assert cp.cached_probe_verdict("stt", max_age_s=ttl) == {
+            "ok": True,
+            "status": 200,
+        }
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(5)
 
 
 def test_configured_capability_without_a_probe_never_schedules(monkeypatch):
