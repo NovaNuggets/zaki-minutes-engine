@@ -132,7 +132,11 @@ async def test_withdrawal_persists_before_stopping_and_returns_content_free_rece
         "changed": True,
         "withdrawn_at": "2026-07-15T08:41:00+00:00",
     }
-    assert stored["status"] == "stopping"
+    # A stop BEFORE admission keeps the stage the bot reached (`requested` here — it never
+    # even emitted `joining`): `stopping` is only written over a status where the bot
+    # actually reached the meeting, or every downstream reader would conclude it had been
+    # live (ADR-0022).
+    assert stored["status"] == "requested"
     assert stored["data"]["zaki_capture"]["state"] == "withdrawn"
     # The STOP path tombstones the AUTHORITY with its own reason — `capture_stopped` —
     # so the transcript write barrier keeps flushing what was captured under valid consent.
@@ -218,7 +222,10 @@ async def test_late_nonterminal_callback_cannot_resurrect_withdrawn_capture(monk
 
     stored = await repo.find_latest(USER, "google_meet", "abc-defg-hij")
     assert stored["id"] == meeting["id"]
-    assert stored["status"] == "stopping"
+    # The withdrawn capture never reached the meeting: the suppressed `active` write keeps
+    # the pre-admission stage (`requested`) rather than laundering the row into `stopping`
+    # — the bot still cannot resurrect (ADR-0022).
+    assert stored["status"] == "requested"
     assert stored["data"]["zaki_capture"]["state"] == "withdrawn"
 
 
@@ -256,7 +263,9 @@ async def test_late_active_callback_is_not_emitted_after_withdrawal(monkeypatch,
     response = client.post("/bots/internal/callback/lifecycle", json=active)
 
     assert response.status_code == 200
-    assert response.json()["meeting_status"] == "stopping"
+    # The bot's late `active` is suppressed (capture withdrawn) and the row keeps the
+    # pre-admission stage it really reached — `joining`, not `stopping` (ADR-0022).
+    assert response.json()["meeting_status"] == "joining"
     assert [
         envelope["data"]["status_change"]["new_status"]
         for envelope in app.state.status_change_webhooks
@@ -499,6 +508,15 @@ async def test_withdrawal_tombstone_does_not_deny_another_tenant(monkeypatch):
         platform="google_meet",
         native_meeting_id="abc-defg-hij",
         withdrawn_at=AUTHORIZED_AT + timedelta(minutes=1),
+    )
+    # The withdrawal keeps the pre-admission stage (`requested`) until the person's stop
+    # lands its terminal — the row is still winding down, so the dedup guard holds it like
+    # any other live bot for a beat (ADR-0022). Once `completed(stopped)` lands, the slot
+    # is free and the tombstone itself still denies nobody.
+    repo.set_status(
+        next(m["id"] for m in repo._meetings.values()
+             if m["data"]["zaki_capture"]["tenant_id"] == "tenant-a"),
+        "completed",
     )
     tenant_b_authority = replace(
         _allowed(), tenant_id="tenant-b", grant_id="grant-a"

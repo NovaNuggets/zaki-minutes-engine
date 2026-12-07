@@ -83,21 +83,18 @@ _REASON_TO_FAILURE_CODE: dict[str, str] = {
 #   prod     1x awaiting_admission_timeout @ awaiting_admission
 #            1x left_alone @ requested
 #
-# `stopped` pre-active is a capture ABANDONED IN THE LOBBY — the sealed user-terminal reason. The
-# engine records that run `completed(stopped)` with the stage it reached (L-0165: a user stop is
-# not a failure), but `zaki-control.v1` reaches `completed` only through `active` and has no
-# `cancelled` member, so the Hub is still told `failed` (`hub_state_for`) with the closest TRUE
-# sealed code: the notetaker was never admitted.  It stays distinguishable from the timeout in
-# `completion_reason`, which the README's diagnostic join surfaces — the sealed code is the
-# user-facing bucket, not the forensic record.  `data['stop_requested']` is NOT used to narrow this
-# further: only 2 of the 5 live `stopped` rows carry it, so it is not a reliable discriminator.
+# `stopped` pre-active is the PERSON'S stop before admission — the sealed user-terminal reason.
+# The engine records that run `completed(stopped)` with the stage it reached (L-0165: a user stop
+# is not a failure), and ADR-0022 / L-0164 makes the Hub hear exactly that: `completed`, never
+# `failed`/`join_denied`. A pre-admission row therefore never reaches this table as a `failed`
+# cause — the code below is only consulted when a pre-active stage reports a REAL failure reason.
 _PRE_ACTIVE_REASON_TO_FAILURE_CODE: dict[str, str] = {
     # `left_alone` means "everyone left" from a bot that was IN the meeting, but the stale-
     # nonterminal and untracked-zombie sweeps reuse it for a bot reconciled away before it ever got
     # in.  Pre-active, that is a lost workload — ours — not a short meeting.
     "left_alone": "upstream_unavailable",
     "startup_alone": "upstream_unavailable",
-    "stopped": "join_denied",
+    "stopped": "upstream_unavailable",
 }
 # `mark_spawn_rejected` — the runtime refused BEFORE any workload existed.  This is the one class
 # the `completion_reason` vocabulary cannot express, because no bot ever ran to report one.
@@ -105,8 +102,12 @@ _SPAWN_REASON_TO_FAILURE_CODE: dict[str, str] = {
     "quota_exhausted": "quota_exhausted",
     "runtime_spawn_failed": "upstream_unavailable",
 }
-# Stages at which the bot had not reached the meeting yet.
-_PRE_ACTIVE_STAGES = frozenset({"requested", "joining", "awaiting_admission", "runtime_spawn"})
+# Stages at which the bot had not reached the meeting yet. `needs_help` is listed even though
+# it is not a `FailureStage` value: a durable row can carry it (or a stage vocabulary that
+# predates the enum tightening), and it is definitionally pre-admission.
+_PRE_ACTIVE_STAGES = frozenset(
+    {"requested", "joining", "awaiting_admission", "needs_help", "runtime_spawn"}
+)
 
 # lifecycle.v1 completion reasons that mean "the run ended at its enforced duration bound" —
 # the owner's leave-after setting or the platform/runtime cap. Only a `completed` terminal may
@@ -118,27 +119,6 @@ _LIMIT_COMPLETION_REASONS = frozenset({"user_limit_reached", "max_bot_time_excee
 def limit_reached_from_meeting_data(data: object) -> bool:
     """True when the meeting row's completion reason names a duration-bound end."""
     return isinstance(data, dict) and data.get("completion_reason") in _LIMIT_COMPLETION_REASONS
-
-
-def hub_state_for(status: object, data: object) -> object:
-    """The lifecycle state the Hub is told for a meeting row.
-
-    The engine ends a capture the user stopped before admission as ``completed(stopped)`` with the
-    stage it reached in ``failure_stage`` (L-0165: a user stop is not a failure). The sealed
-    ``zaki-control.v1`` graph reaches ``completed`` only through ``active`` (``_ADJACENCY``, pinned
-    by the conformance suite), so forwarded as-is that terminal is refused by the adjacency guard
-    and the Hub's capture never settles. Until the contract gains the edge, the Hub is told what it
-    was told before L-0165 — ``failed`` — and ``failure_code_from_meeting_data`` names the same
-    code (``join_denied``) from the same row. Every other row passes through unchanged.
-    """
-    if (
-        status == "completed"
-        and isinstance(data, dict)
-        and data.get("completion_reason") == "stopped"
-        and data.get("failure_stage") in _PRE_ACTIVE_STAGES
-    ):
-        return "failed"
-    return status
 
 
 def failure_code_from_meeting_data(data: object) -> str | None:
@@ -191,11 +171,47 @@ _LIFECYCLE_STATES = frozenset(_ADJACENCY)
 _RECOVERY_STEPS: dict[str, tuple[str, ...]] = {
     "joining": ("joining",),
     "awaiting_admission": ("joining", "awaiting_admission"),
+    "needs_help": ("joining", "needs_help"),
     "active": ("joining", "active"),
     "stopping": ("joining", "active", "stopping"),
     "completed": ("joining", "active", "completed"),
     "failed": ("failed",),
 }
+
+
+def _stopped_before_admission(data: object) -> bool:
+    """True when the meeting row is a ``completed(stopped)`` whose stage never reached ``active``.
+
+    That is exactly the person's stop before admission (L-0165): the ONLY way a pre-admission
+    capture ends ``completed``. The stage survives in ``failure_stage`` (#807), which is also
+    what tells it apart from a completion that delivered a meeting — those carry no
+    ``failure_stage`` (the FSM sets it only off ``active``).
+    """
+    return (
+        isinstance(data, dict)
+        and data.get("completion_reason") == "stopped"
+        and data.get("failure_stage") in _PRE_ACTIVE_STAGES
+    )
+
+
+def _recovery_steps(state: str, data: object) -> tuple[str, ...]:
+    """The replay path for ``state``, honest about how far the bot actually got.
+
+    A ``completed`` row that stopped BEFORE admission must not replay through ``active`` — the
+    Hub would be told the capture went live when it never did. Its path walks only the stages
+    the row records (``failure_stage``), then ``completed`` — every edge is adjacency-legal
+    because the sealed graph reaches ``completed`` from each pre-admission state.
+    """
+    if state == "completed" and _stopped_before_admission(data):
+        stage = data.get("failure_stage")
+        if stage == "awaiting_admission":
+            prefix = ("joining", "awaiting_admission")
+        elif stage == "needs_help":
+            prefix = ("joining", "needs_help")
+        else:
+            prefix = ("joining",)
+        return prefix + ("completed",)
+    return _RECOVERY_STEPS.get(state, ())
 
 
 def _legal_path(current: str, target: str) -> tuple[str, ...] | None:
@@ -462,7 +478,6 @@ class ControlCallbackDispatcher:
         capture = await self._store.get_capture_for_meeting(str(meeting_id))
         if capture is None:
             return
-        state = hub_state_for(state, meeting_row.get("data"))
         failure = failure_code_from_meeting_data(meeting_row.get("data"))
         await self.record_capture_status(
             capture, state=state, failure_code=failure,
@@ -483,7 +498,7 @@ class ControlCallbackDispatcher:
         capture = await self._store.get_capture_for_meeting(str(meeting_id))
         if capture is None:
             return
-        state = hub_state_for(meeting_row.get("status"), meeting_row.get("data"))
+        state = meeting_row.get("status")
         if not isinstance(state, str) or state == "requested":
             return
         failure = failure_code_from_meeting_data(meeting_row.get("data"))
@@ -492,7 +507,7 @@ class ControlCallbackDispatcher:
         # not by wall-clock-at-reconcile (which settled 2033s for a 2-min meeting).
         ended_at = _meeting_end(meeting_row.get("end_time"))
         limit = limit_reached_from_meeting_data(meeting_row.get("data"))
-        for step in _RECOVERY_STEPS.get(state, ()):
+        for step in _recovery_steps(state, meeting_row.get("data")):
             await self.record_capture_status(
                 capture,
                 state=step,
