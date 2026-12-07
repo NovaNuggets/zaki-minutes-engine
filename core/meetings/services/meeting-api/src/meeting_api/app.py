@@ -27,6 +27,9 @@ the conformance harness — the conformance assertions therefore drive THIS ship
 from __future__ import annotations
 
 import asyncio
+import logging
+import os
+import threading
 import time
 from typing import Optional
 
@@ -40,6 +43,8 @@ from .collector.ports import RedisBus, TranscriptStore
 from .lifecycle.machine import LifecycleSink, MeetingStore
 from .obs import TraceMiddleware
 from .zaki_read import build_router as _build_zaki_read_router
+
+log = logging.getLogger("meeting_api.app")
 
 
 def _xpending_total(summary) -> "Optional[int]":
@@ -107,6 +112,102 @@ async def _pipeline_health(app) -> "tuple[dict, bool]":
     return {"loops": loops, "consumer_lag": lag, "pending_depth": pending_depth}, degraded
 
 
+def _capability_health_rows(app) -> dict:
+    """The /health ``capabilities`` rows with NO probe I/O on the event loop.
+
+    Same row shape ``config_preflight.capability_health`` produces — the env-level tri-state per
+    capability plus the last cached live-probe verdict (a failed probe demotes the row to
+    ``misconfigured``) — but the probe itself never runs here: the metered STT round-trip is a
+    billed ``urlopen`` of up to ``timeout_s`` seconds, and one stale poll must not stall every
+    request in the process. A verdict inside its ``ttl_s`` is served as today; a STALE verdict is
+    served as it stands (a config fault still demotes the row) while ONE off-loop refresh is
+    started; with NO verdict yet the row simply omits ``probe`` and a refresh is started. Only a
+    capability whose env state is ``configured`` ever schedules a refresh — the probe is the
+    expensive half of the capability check, and an unconfigured one has nothing to verify.
+    """
+    from . import config_preflight as cp
+
+    env = os.environ
+    decl = cp.load_declaration()
+    caps = decl.get("capabilities") or {}
+    rows = {}
+    stale = []
+    now = time.monotonic()
+    for name, state in cp.capability_states(env).items():
+        row: dict = {"state": state}
+        spec = (caps.get(name) or {}).get("probe")
+        if spec and state == cp.CONFIGURED:
+            hit = cp._probe_cache.get(name)
+            if hit is None:
+                stale.append(name)
+            else:
+                row["probe"] = hit["result"]
+                if not hit["result"].get("ok"):
+                    row["state"] = cp.MISCONFIGURED
+                if (now - hit["at"]) >= float(spec.get("ttl_s") or 60):
+                    stale.append(name)
+        rows[name] = row
+    if stale:
+        _schedule_probe_refresh(app, stale)
+    return rows
+
+
+def _schedule_probe_refresh(app, names) -> None:
+    """Start ONE probe refresh on a daemon thread — single-flight per app.
+
+    The handler never waits for it. The in-flight mark is set BEFORE the thread starts and
+    cleared on every exit path: if building or starting the thread raises, the mark is
+    cleared under the lock and a warning is logged so /health still answers from the cache;
+    once the thread runs, its ``finally`` clears the mark, so a probe that raises cannot
+    wedge the next stale poll. While a refresh is in flight further stale polls are served
+    from the cache without scheduling another billed round-trip.
+    """
+    lock = app.state.probe_refresh_lock
+    with lock:
+        if app.state.probe_refresh_in_flight:
+            return
+        app.state.probe_refresh_in_flight = True
+
+    def _run() -> None:
+        try:
+            _refresh_stale_probes(names)
+        except Exception:  # noqa: BLE001 — a failed refresh must never take the process down
+            log.warning("config.v1 probe refresh failed", exc_info=True)
+        finally:
+            with lock:
+                app.state.probe_refresh_in_flight = False
+
+    try:
+        threading.Thread(
+            target=_run, name="meeting-api-config-probe-refresh", daemon=True
+        ).start()
+    except BaseException:  # noqa: BLE001 — a thread that never starts must not wedge the mark
+        with lock:
+            app.state.probe_refresh_in_flight = False
+        log.warning("config.v1 probe refresh could not start", exc_info=True)
+
+
+def _refresh_stale_probes(names) -> None:
+    """Re-run each named capability's probe OFF the event loop.
+
+    ``_cached_probe`` re-applies the ``ttl_s`` freshness rule at run time — a verdict that
+    refreshed meanwhile is not re-billed — and writes ``_probe_cache`` exactly as the synchronous
+    path does, so ``cached_probe_verdict`` (the spawn gate) sees the result unchanged. The env
+    state is re-derived here too: a capability that lost its ``configured`` state between the
+    poll and the thread start never probes.
+    """
+    from . import config_preflight as cp
+
+    env = os.environ
+    decl = cp.load_declaration()
+    caps = decl.get("capabilities") or {}
+    states = cp.capability_states(env)
+    for name in names:
+        spec = (caps.get(name) or {}).get("probe")
+        if spec and states.get(name) == cp.CONFIGURED:
+            cp._cached_probe(name, spec, env)
+
+
 def create_app(
     *,
     # collector ports
@@ -153,16 +254,21 @@ def create_app(
     app = FastAPI(title="Vexa Meeting API (v0.12)", version="0.12.0")
     # The edge: read/mint X-Trace-Id and bind it for the request (logevent.v1 trace_id).
     app.add_middleware(TraceMiddleware)
+    # Single-flight guard for the off-loop config.v1 probe refresh (L-2036): at most one billed
+    # probe round-trip in flight per app, however many stale /health polls arrive.
+    app.state.probe_refresh_lock = threading.Lock()
+    app.state.probe_refresh_in_flight = False
 
     # --- shared liveness probe (gate:health): the unified process is up. No auth. The ADDITIVE
     # `capabilities` rows are the config.v1 tri-states (stt · object_storage) incl. the cached STT
     # live auth probe (ADR-0026) — existing consumers key on `status` only and keep working; the
-    # rows never flip `status` (an unconfigured capability degrades a FEATURE, not the process). ---
+    # rows never flip `status` (an unconfigured capability degrades a FEATURE, not the process).
+    # L-2036: the rows are served from the cache and a stale/missing verdict refreshes on a daemon
+    # thread — the metered probe never runs on the event loop, so /health answers while it flies. ---
     @app.get("/health")
     async def health():
-        from .config_preflight import capability_health
-
-        body = {"status": "ok", "service": "meeting-api", "capabilities": capability_health()}
+        body = {"status": "ok", "service": "meeting-api",
+                "capabilities": _capability_health_rows(app)}
         # #527: additive `pipeline` section — present ONLY when the background loops are wired
         # (build_production_app sets app.state.pipeline_ticks). On the bare app-factory path (unit
         # tests, conformance) the section is omitted and status stays "ok" — existing /health
@@ -175,6 +281,13 @@ def create_app(
                 body["status"] = "degraded"
                 return JSONResponse(body, status_code=503)
         return body
+
+    # --- process liveness for the chart's probe (L-2036): answers "the process is up" and NOTHING
+    # else — no capability rows, no pipeline reads, no probe I/O, so it can never stall behind the
+    # metered STT refresh or a degraded dependency. /health stays the readiness surface. ---
+    @app.get("/livez")
+    async def livez():
+        return {"status": "ok", "service": "meeting-api"}
 
     # --- bot_spawn ports (resolved FIRST: the meeting_repo is also the lifecycle-persistence target) ---
     if meeting_repo is None:

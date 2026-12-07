@@ -14,6 +14,8 @@ from meeting_api import create_app
 from meeting_api import config_preflight as cp
 from meeting_api.bot_spawn.fakes import FakeRuntimeClient, InMemoryMeetingRepo
 
+from conftest import wait_until
+
 HEADERS = {"x-user-id": "7"}
 
 
@@ -143,12 +145,20 @@ def test_env_only_state_never_probes():
 
 def test_health_carries_capability_rows_additively(monkeypatch):
     monkeypatch.setattr(cp, "_run_probe", lambda spec, env: {"ok": True, "status": 405})
-    r = _client().get("/health")
+    client = _client()
+    r = client.get("/health")
     assert r.status_code == 200
     body = r.json()
     # the pre-existing consumers' keys are untouched
     assert body["status"] == "ok"
     assert body["service"] == "meeting-api"
+    # L-2036: with a COLD probe cache the first poll serves the row without `probe` and starts
+    # one off-loop refresh — let it land, then the verdict rides the row exactly as before.
+    assert "probe" not in body["capabilities"]["stt"]
+    assert wait_until(lambda: cp._probe_cache.get("stt") is not None)
+    r2 = client.get("/health")
+    assert r2.status_code == 200
+    body = r2.json()
     # the additive config.v1 rows (conftest sets the STT pair → configured)
     assert body["capabilities"]["stt"]["state"] == cp.CONFIGURED
     assert body["capabilities"]["stt"]["probe"]["ok"] is True
